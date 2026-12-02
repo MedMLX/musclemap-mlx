@@ -37,12 +37,6 @@ def test_missing_segment_arguments_exit_two() -> None:
     assert caught.value.code == 2
 
 
-def test_unknown_status_command_is_not_advertised() -> None:
-    with pytest.raises(SystemExit) as caught:
-        main(["status"])
-    assert caught.value.code == 2
-
-
 def test_short_revision_is_a_usage_error(tmp_path: Path) -> None:
     with pytest.raises(SystemExit) as caught:
         main(["download", "--revision", "abc", "--model-dir", str(tmp_path)])

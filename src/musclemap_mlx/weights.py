@@ -15,7 +15,7 @@ from musclemap_mlx.config import (
     ParameterInventory,
     expected_parameters,
 )
-from musclemap_mlx.network import MuscleMapUNet
+from musclemap_mlx.network import MuscleMapUNet, Precision
 
 
 def load_network(
@@ -23,6 +23,7 @@ def load_network(
     spec: ModelSpec,
     *,
     inventory: ParameterInventory | None = None,
+    precision: Precision = "source-fp32",
 ) -> MuscleMapUNet:
     """Load and validate the converted tensors, then construct the MLX graph.
 
@@ -38,7 +39,7 @@ def load_network(
     expected = inventory or expected_parameters(spec)
     weights = load_tensors(path, model_id=MODEL_ID, label="MuscleMap", shapes=expected.shapes)
     runtime.eval(list(weights.values()))
-    return MuscleMapUNet(weights, spec, expected, mx=runtime)
+    return MuscleMapUNet(weights, spec, expected, mx=runtime, precision=precision)
 
 
 def weights_inventory(spec: ModelSpec) -> ParameterInventory:

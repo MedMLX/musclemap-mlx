@@ -62,7 +62,6 @@ MedMLX = "https://github.com/MedMLX/medmlx"
 musclemap = "musclemap_mlx.medmlx:MODEL"
 [dependency-groups]
 dev = [
-  "monai==1.6.1",
   "pyright==1.1.414",
   "pytest>=8.4,<10",
   "ruff>=0.13,<1",

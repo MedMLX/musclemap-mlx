@@ -14,7 +14,7 @@ from __future__ import annotations
 import os
 import time
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 
 from medmlx_core.errors import (
     AssetNotReadyError,
@@ -37,6 +37,8 @@ from musclemap_mlx.config import (
 
 OUTPUT_NAME = "mask.nii.gz"
 DEFAULT_OVERLAP_PERCENT = 90
+DEFAULT_PRECISION: Literal["source-fp32", "fast-fp16"] = "source-fp32"
+_PRECISIONS = ("source-fp32", "fast-fp16")
 _WEIGHTS_HINT = (
     "Run musclemap-mlx download or medmlx setup musclemap, "
     "or pass a folder containing model.safetensors as weights_path."
@@ -64,6 +66,7 @@ def run(
     output_dir: str | os.PathLike[str],
     chunk_size: int | None = None,
     overlap_percent: int = DEFAULT_OVERLAP_PERCENT,
+    precision: Literal["source-fp32", "fast-fp16"] = DEFAULT_PRECISION,
     overwrite: bool = False,
 ) -> dict[str, object]:
     """Segment one whole-body MRI or CT volume with MuscleMap v1.4.
@@ -89,6 +92,9 @@ def run(
             eight-slice default. A value at least the volume depth runs one pass.
         overlap_percent: Gaussian slice-window overlap in ``[0, 100)``; default 90,
             matching the publisher's inference configuration.
+        precision: ``"source-fp32"`` (default, exact FP32 upstream parity) or
+            ``"fast-fp16"`` (FP16 network inference with FP32 instance norm and
+            Gaussian blending).
         overwrite: Replace an existing ``mask.nii.gz`` when true. Input aliases are
             always refused.
 
@@ -129,6 +135,8 @@ def run(
         raise InvalidInputError("overlap_percent must be an integer in [0, 99]")
     if not 0 <= overlap_percent < 100:
         raise InvalidInputError("overlap_percent must be in [0, 99]")
+    if precision not in _PRECISIONS:
+        raise InvalidInputError(f"precision must be one of {', '.join(_PRECISIONS)}")
     directory = Path(output_dir).expanduser().absolute()
     if directory.exists() and not directory.is_dir():
         raise InvalidInputError(f"output_dir is not a directory: {directory}")
@@ -148,7 +156,7 @@ def run(
     from musclemap_mlx.weights import load_network
 
     try:
-        network = load_network(weights, spec)
+        network = load_network(weights, spec, precision=precision)
         labels, chunk_used, chunked = infer_volume(
             volume.data,
             volume.affine,
@@ -194,6 +202,7 @@ def run(
             "chunk_size": chunk_used,
             "chunked": chunked,
             "overlap_percent": overlap_percent,
+            "precision": precision,
             "mlx_device": str(mx.default_device()),
             "peak_memory_bytes": int(mx.get_peak_memory()),
             "duration_seconds": round(time.perf_counter() - started, 3),

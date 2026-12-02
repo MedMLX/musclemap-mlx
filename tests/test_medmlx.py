@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 
 import numpy as np
 import pytest
@@ -78,4 +78,15 @@ def test_missing_converted_file_is_an_asset_error(tmp_path: Path) -> None:
             image_path=image,
             weights_path=tmp_path / "weights",
             output_dir=tmp_path / "out",
+        )
+
+
+def test_invalid_precision_is_rejected(tmp_path: Path) -> None:
+    image = tmp_path / "image.nii.gz"
+    _image(image)
+    with pytest.raises(InvalidInputError, match="precision"):
+        medmlx.run(
+            image_path=image,
+            output_dir=tmp_path / "out",
+            precision=cast(Literal["source-fp32", "fast-fp16"], "fp8"),
         )

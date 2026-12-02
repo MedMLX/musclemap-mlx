@@ -1,6 +1,5 @@
 # Upstream reference environment for MuscleMap v1.4 (dev-only).
-# torch 2.4.1 and MONAI 1.3.2 follow reference/requirements.txt; Python 3.12 is
-# required because torch 2.4.1 has no CPython 3.13 wheel.
+# The reference uses Python 3.11 with the upstream torch and MONAI versions.
 torch==2.4.1
 monai==1.3.2
 numpy==1.24.4

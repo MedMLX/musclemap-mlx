@@ -18,7 +18,7 @@ mode="bilinear")`` pull mapping.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Protocol, cast
@@ -188,11 +188,22 @@ def read_chunk(volume: ReadVolume, start: int, end: int) -> ReadVolume:
 
     ``mm_util._write_temp_chunk`` writes float32 pixels with the original storage
     dtype. NiBabel consequently rescales integer images, including their zeros.
-    This round trip must precede nonzero normalization to match that contract,
-    so it uses nibabel directly: ``write_like`` casts to the stored dtype without
-    rescaling and keeps NIfTI-2, where upstream writes NIfTI-1.
+    When the source file is already float32 with identity scaling in millimeters,
+    slicing the admitted array in memory matches that round trip identically.
     """
     header = volume.source.header
+    slope = float(header["scl_slope"].item())
+    inter = float(header["scl_inter"].item())
+    units = int(header["xyzt_units"].item()) & 0x07
+    if (
+        header.get_data_dtype() == np.dtype(np.float32)
+        and int(header["sizeof_hdr"].item()) != 540
+        and units in (0, 2)
+        and (np.isnan(slope) or slope in (0.0, 1.0))
+        and (np.isnan(inter) or inter == 0.0)
+    ):
+        chunk_data = np.ascontiguousarray(volume.data[..., start:end], dtype=np.float32)
+        return ReadVolume(source=replace(volume.source, data=chunk_data), affine=volume.affine)
     with TemporaryDirectory(prefix="musclemap-chunk-") as temporary:
         path = Path(temporary) / "chunk.nii"
         image = nib.Nifti1Image(
@@ -200,6 +211,57 @@ def read_chunk(volume: ReadVolume, start: int, end: int) -> ReadVolume:
         )
         nib.save(image, str(path))
         return read_nifti(path)
+
+
+@dataclass(frozen=True, slots=True)
+class AxisAlignedInverse2D:
+    """Separable 1D sample coordinates for axis-aligned 2D bilinear logit inversion."""
+
+    sx: Float64Array
+    sy: Float64Array
+    crop_start_h: int
+    crop_start_w: int
+    crop_h: int
+    crop_w: int
+    oriented_h: int
+    oriented_w: int
+
+
+def axis_aligned_inverse_2d(geometry: VolumeGeometry) -> AxisAlignedInverse2D | None:
+    """Return 1D bilinear coordinates when inverse spacing is diagonal with identity Z."""
+    inv = np.linalg.solve(geometry.spaced_affine, geometry.oriented_affine)
+    diag = np.diag(np.diag(inv[:3, :3]))
+    if (
+        not np.allclose(inv[:3, :3], diag, atol=1e-9)
+        or not np.isclose(inv[2, 2], 1.0, atol=1e-9)
+        or not np.isclose(inv[2, 3], 0.0, atol=1e-9)
+        or geometry.crop_start[2] != 0
+        or geometry.crop_shape[2] != geometry.oriented_shape[2]
+        or geometry.spaced_shape[2] != geometry.oriented_shape[2]
+    ):
+        return None
+    oh, ow, _ = geometry.oriented_shape
+    sh_s, sw_s, _ = geometry.spaced_shape
+    sx = np.clip(
+        inv[0, 0] * np.arange(oh, dtype=np.float64) + inv[0, 3],
+        0.0,
+        float(sh_s - 1),
+    )
+    sy = np.clip(
+        inv[1, 1] * np.arange(ow, dtype=np.float64) + inv[1, 3],
+        0.0,
+        float(sw_s - 1),
+    )
+    return AxisAlignedInverse2D(
+        sx=sx,
+        sy=sy,
+        crop_start_h=geometry.crop_start[0],
+        crop_start_w=geometry.crop_start[1],
+        crop_h=geometry.crop_shape[0],
+        crop_w=geometry.crop_shape[1],
+        oriented_h=oh,
+        oriented_w=ow,
+    )
 
 
 def invert_logits(logits: Float32Array, geometry: VolumeGeometry) -> Float32Array:
@@ -387,6 +449,36 @@ def _resample_monai(
     x_coords = _linspace_from_neg_one(out_width)
     y_coords = _linspace_from_neg_one(out_height)
     z_coords = _linspace_from_neg_one(out_depth)
+    if (
+        np.allclose(theta[:3, :3], np.diag(np.diag(theta[:3, :3])), atol=0.0)
+        and np.array_equal(theta[3, :], np.array([0.0, 0.0, 0.0, 1.0]))
+    ):
+        gx = _fma(x_coords, np.float64(theta[0, 0]), np.float64(theta[0, 3]))
+        gy = _fma(y_coords, np.float64(theta[1, 1]), np.float64(theta[1, 3]))
+        gz = _fma(z_coords, np.float64(theta[2, 2]), np.float64(theta[2, 3]))
+        ix_1d = np.clip(_fma(gx + 1.0, np.float64(width), np.float64(-1.0)) / 2.0, 0, width - 1)
+        iy_1d = np.clip(_fma(gy + 1.0, np.float64(height), np.float64(-1.0)) / 2.0, 0, height - 1)
+        iz_1d = np.clip(_fma(gz + 1.0, np.float64(depth), np.float64(-1.0)) / 2.0, 0, depth - 1)
+        x0_1d = np.floor(ix_1d).astype(np.int64)
+        x1_1d = np.minimum(x0_1d + 1, width - 1)
+        wx_1d = (ix_1d - x0_1d)[None, None, :]
+        y0_1d = np.floor(iy_1d).astype(np.int64)
+        y1_1d = np.minimum(y0_1d + 1, height - 1)
+        wy_1d = (iy_1d - y0_1d)[None, :, None]
+        z_identity = out_depth == depth and np.array_equal(
+            iz_1d, np.arange(depth, dtype=np.float64)
+        )
+        z0_1d = np.floor(iz_1d).astype(np.int64)
+        z1_1d = np.minimum(z0_1d + 1, depth - 1)
+        wz_1d = (iz_1d - z0_1d)[:, None, None]
+        output = np.empty((data.shape[0], *output_shape), dtype=np.float32)
+        for channel in range(data.shape[0]):
+            arr = np.asarray(data[channel], dtype=np.float64)
+            arr_z = arr if z_identity else arr[z0_1d] * (1.0 - wz_1d) + arr[z1_1d] * wz_1d
+            arr_zy = arr_z[:, y0_1d, :] * (1.0 - wy_1d) + arr_z[:, y1_1d, :] * wy_1d
+            out_c = arr_zy[:, :, x0_1d] * (1.0 - wx_1d) + arr_zy[:, :, x1_1d] * wx_1d
+            output[channel] = out_c.astype(np.float32, copy=False)
+        return output
     base = np.empty((out_depth, out_height, out_width, 4), dtype=np.float64)
     base[..., 0] = x_coords
     base[..., 1] = y_coords[None, :, None]

@@ -223,19 +223,6 @@ wheels = [
 ]
 
 [[package]]
-name = "monai"
-version = "1.6.1"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "numpy" },
-    { name = "torch" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/1b/b0/c1d19d39824e07d0fe911829a61aef410aaaf84cd5c3fce8fd58def31ab1/monai-1.6.1.tar.gz", hash = "sha256:e24ae4bb944f1779b7a6445acc4ff2efd9cc504d05dffe2498c49af117350136", size = 1336418, upload-time = "2026-09-27T19:40:25.342Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/67/cd/e9d2ff282a9691a810d9a3b61064989d8577c4a0c6406639a9077993a2d1/monai-1.6.1-py3-none-any.whl", hash = "sha256:dbd3b1dd309e752e0477ed73fde03b92f80ac74bfb8a8c4260f018b5d6ab2b0b", size = 1677458, upload-time = "2026-09-27T19:40:21.758Z" },
-]
-
-[[package]]
 name = "mpmath"
 version = "1.3.0"
 source = { registry = "https://pypi.org/simple" }
@@ -258,7 +245,6 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "monai" },
     { name = "pyright" },
     { name = "pytest" },
     { name = "ruff" },
@@ -278,7 +264,6 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "monai", specifier = "==1.6.1" },
     { name = "pyright", specifier = "==1.1.414" },
     { name = "pytest", specifier = ">=8.4,<10" },
     { name = "ruff", specifier = ">=0.13,<1" },

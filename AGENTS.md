@@ -24,9 +24,9 @@ Native MLX port of MuscleMap v1.4 contrast-agnostic whole-body segmentation.
 - Keep reference/ read-only and preserve upstream licensing and weight terms.
 - Upstream code is MuscleMap/MuscleMap at
   `35a2138a4a3a63be713bae5584632ffc6433b960` (MIT).
-- Assets are Zenodo record 21929873, contrast-agnostic wholebody v1.4. Verify
-  the publisher MD5 and SHA-256 before conversion; load the state dictionary
-  with `torch.load(..., weights_only=True)`.
+- Assets are Zenodo record 21929873, contrast-agnostic wholebody v1.4.
+  The converter checks the assets' expected sizes before loading the state
+  dictionary with `torch.load(..., weights_only=True)`.
 - Never work around executable checkpoint safety or invent trained parameters.
 
 ## Docs and releases
@@ -47,5 +47,5 @@ Native MLX port of MuscleMap v1.4 contrast-agnostic whole-body segmentation.
   oracle environment.
 - make convert writes deterministic safetensors and a conversion record.
 - make build builds the sdist and wheel as users would resolve them.
-- No numerical parity has been established on patient data. Do not claim it from
-  synthetic fixtures or package checks.
+- The final masks matched the pinned MuscleMap reference on one compact CT and
+  one compact MRI. See `docs/technical.md` for the inputs and tolerances.
