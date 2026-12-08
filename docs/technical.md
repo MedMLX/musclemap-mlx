@@ -37,10 +37,15 @@ The default is eight source slices; a chunk size at least the depth skips chunk
 serialization and processes the whole image. Comparisons require the same
 chunk size.
 
-Network operations run through MLX on Metal in float32. NIfTI I/O, geometry,
-Gaussian accumulation, argmax and connected components run on the host. An
-unavailable Metal device fails explicitly. Stored output is int16, with the
-original affine, distinct qform/sform matrices and codes, and unit metadata.
+Network inference, sliding-window extraction, Gaussian blending and
+axis-aligned bilinear argmax run through MLX on Metal. Host execution handles
+NIfTI I/O, preprocessing, oblique inverse geometry and connected-component
+filtering. `source-fp32` (default) keeps float32 weights and activations;
+`fast-fp16` uses float16 network convolutions and `matmul`/`col2im` transposed
+convolutions with float32 statistics in the fused two-pass centered Metal
+instance normalization and float32 Gaussian accumulation. An unavailable Metal
+device fails explicitly. Stored output is int16, with the original affine,
+distinct qform/sform matrices and codes, and unit metadata.
 Unknown spatial units are interpreted as mm while retaining the original unit
 field; meter and micron headers are converted to mm; other units are rejected.
 
@@ -73,7 +78,7 @@ Qualification on 2026-11-13 used Python 3.13, MLX 0.32.4 and float32 on an Apple
 Silicon Mac. The independent reference used Python 3.11,
 PyTorch 2.4.1, MONAI 1.3.2, NumPy 1.24.4, NiBabel 5.2.1 and SciPy 1.11.4,
 with one CPU thread. Reference execution completed both on the Mac and on a
-DGX Spark GB10 using its CPU with the same pinned dependencies. Both examples
+separate Linux host using its CPU with the same pinned dependencies. Both examples
 used eight-slice chunks and 90% overlap. The table reports the largest error
 across these two independent reference executions.
 
@@ -131,10 +136,10 @@ preprocessing) on one worker thread while the current chunk runs on Metal. On
 2026-11-15, with the same setup and twelve alternating pairs against `7a5169f`,
 warm CT time fell from 5.79 s to 5.50 s (paired 96% ratio interval
 0.914–0.956); MRI fell from 2.37 s to 2.26 s (0.938–0.996). Masks were
-identical and peak process footprint was unchanged. A window runs in about
-6.9 ms, which is now about 85% of chunk time. Zero-padding the 114-channel top
-layer to 128 channels reduced it to 6.3 ms but selected an MLX convolution with
-about 167 MB more peak memory, so it was not adopted.
+identical and peak process footprint was unchanged. A window ran in about 6.9 ms. The subsequent fused Metal pipeline adopted
+128-channel top-layer alignment, `SW_BATCH_SIZE=16`, vec4 Metal instance
+normalization, Metal Gaussian blending and bilinear argmax, and opt-in
+`fast-fp16`.
 
 The largest-component filter labels each anatomical ID inside that ID's
 bounding box (`scipy.ndimage.find_objects`) instead of scanning the whole volume
@@ -148,11 +153,11 @@ merging the labels into 15 IDs with many components each, and with negative IDs.
 ## Peak memory
 
 The README's peak MLX memory is `details.peak_memory_bytes` (`mx.get_peak_memory()`
-after `mx.reset_peak_memory()`) from one `musclemap-mlx==0.1.1` run with default
-settings (eight-slice chunks, 90% overlap) on a 543x543x568 autoPET-III whole-body CT
-resampled to 1.5 mm: 542,336,612 bytes, measured on 2026-11-13 with MLX 0.32.4.
-A repeat `musclemap-mlx==0.1.1` run on the same CT on 2026-11-14 (MLX 0.32.4) reported the
-same peak and `details.duration_seconds` of 1309 s.
+after `mx.reset_peak_memory()`) from a run with default settings (eight-slice
+chunks, 90% overlap) on the 543x543x568 autoPET-III whole-body CT resampled to
+1.5 mm, measured on 2026-12-06 with MLX 0.32.5 on an Apple M5 Max:
+6,405,225,124 bytes (6.4 GB) for `source-fp32` (`duration_seconds` 124.1 s) and
+3,865,771,536 bytes (3.9 GB) for `fast-fp16` (`duration_seconds` 73.0 s).
 
 ## Reproduce
 

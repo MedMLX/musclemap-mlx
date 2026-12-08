@@ -21,6 +21,8 @@ def test_declaration_preserves_labels_and_setup_boundary() -> None:
     assert medmlx.MODEL["id"] == "musclemap"
     assert medmlx.MODEL["task"] == "segmentation"
     assert medmlx.MODEL["setup_supported"] is True
+    peak = medmlx.MODEL["peak_memory_gb"]
+    assert isinstance(peak, float) and peak > 0
     labels = cast(dict[str, str], medmlx.MODEL["labels"])
     assert len(labels) == 114
     assert labels["0"] == "background"

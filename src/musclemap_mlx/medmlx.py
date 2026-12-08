@@ -54,6 +54,7 @@ MODEL = {
         "Segment 113 whole-body muscle and bone structures in MRI or CT with the "
         "contrast-agnostic MuscleMap v1.4 2D MONAI UNet."
     ),
+    "peak_memory_gb": 6.4,
     "setup_supported": True,
     "labels": {str(item["value"]): str(item["name"]) for item in _SPEC.label_details},
 }
@@ -168,7 +169,8 @@ def run(
         )
     except (ValueError, RuntimeError) as error:
         raise ModelExecutionError(f"MuscleMap inference failed: {error}") from error
-    if not set(np.unique(labels).tolist()) <= set(spec.class_labels):
+    label_ids, label_counts = np.unique(labels, return_counts=True)
+    if not set(label_ids.tolist()) <= set(spec.class_labels):
         raise ModelExecutionError("MuscleMap produced labels outside the published ID table")
     try:
         publish({mask_path: lambda staged: write_mask(staged, labels, volume.source)})
@@ -176,7 +178,7 @@ def run(
         raise ModelExecutionError(f"Could not write MuscleMap mask: {error}") from error
     counts = {
         str(int(value)): int(count)
-        for value, count in zip(*np.unique(labels, return_counts=True), strict=True)
+        for value, count in zip(label_ids, label_counts, strict=True)
         if int(value) != 0
     }
     return {

@@ -17,6 +17,7 @@ mode="bilinear")`` pull mapping.
 
 from __future__ import annotations
 
+import io
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -33,7 +34,7 @@ from medmlx_core.transforms import (
     orient,
     spacing_grid,
 )
-from medmlx_core.volumes import NiftiHeader, Volume, read_volume
+from medmlx_core.volumes import NiftiHeader, Volume, read_volume, save_nifti
 from scipy import ndimage
 
 from musclemap_mlx.config import (
@@ -49,9 +50,18 @@ type Shape3 = tuple[int, int, int]
 
 
 class _NiftiImage(Protocol):
+    @property
+    def dataobj(self) -> object: ...
+
     def set_qform(self, affine: Float64Array, code: int) -> None: ...
 
     def set_sform(self, affine: Float64Array, code: int) -> None: ...
+
+    def to_filename(self, filename: Path) -> None: ...
+
+    def to_stream(self, io_obj: io.IOBase) -> None: ...
+
+    def set_filename(self, filename: str) -> None: ...
 
 
 class _Nibabel(Protocol):
@@ -60,8 +70,6 @@ class _Nibabel(Protocol):
     def Nifti1Image(
         self, dataobj: npt.ArrayLike, affine: Float64Array, header: NiftiHeader
     ) -> _NiftiImage: ...
-
-    def save(self, img: _NiftiImage, filename: str) -> None: ...
 
 
 nib = cast(_Nibabel, nib_runtime)
@@ -209,7 +217,7 @@ def read_chunk(volume: ReadVolume, start: int, end: int) -> ReadVolume:
         image = nib.Nifti1Image(
             volume.data[..., start:end], header.get_best_affine(), header.copy()
         )
-        nib.save(image, str(path))
+        save_nifti(image, path)
         return read_nifti(path)
 
 
@@ -305,27 +313,27 @@ def discretize(logits: Float32Array, spec: ModelSpec) -> Int16Array:
     return np.ascontiguousarray(mapping[class_indices])
 
 
-def keep_largest_components(labels: Int16Array) -> Int16Array:
+def keep_largest_components(labels: Int16Array, *, inplace: bool = False) -> Int16Array:
     """Keep the largest 6-connected component for every nonzero label.
 
-    This mirrors ``mm_util.connected_chunks(..., connectivity=1)``. It is host
-    numerical postprocessing, not network math.
+    This mirrors ``mm_util.connected_chunks(..., connectivity=1)``. Pass
+    ``inplace=True`` for a writable mask owned by the caller.
     """
     if labels.ndim != 3:
         raise ValueError(f"Expected a 3D label map, got shape {labels.shape}")
-    result = np.array(labels, dtype=np.int16, copy=True)
+    result = labels if inplace else np.array(labels, dtype=np.int16, copy=True)
     structure = ndimage.generate_binary_structure(3, 1)
-    values = np.unique(result)
     # Every voxel of a label, hence every component, lies in the label's bounding
     # box, and labelling the box visits voxels in the same raster order, so the
     # components, their numbering and the kept one match a full-volume pass. The
-    # uint16 view gives each nonzero int16 ID its own find_objects index.
+    # uint16 view gives each nonzero int16 ID its own find_objects index, with
+    # empty entries for absent labels.
     boxes = ndimage.find_objects(result.view(np.uint16))
-    for label, index in zip(values.tolist(), values.view(np.uint16).tolist(), strict=True):
-        if label == 0:
+    for index, box in enumerate(boxes, start=1):
+        if box is None:
             continue
-        # find_objects returns None only for absent IDs; ``values`` are present.
-        region = result[boxes[index - 1]]
+        label = index if index < 32768 else index - 65536
+        region = result[box]
         mask = region == label
         components, count = ndimage.label(mask, structure=structure)
         if int(count) <= 1:
@@ -354,7 +362,7 @@ def write_mask(path: Path, labels: Int16Array, source: Volume[np.float32]) -> No
     sform = source.header.get_sform() if source.sform_code else affine
     image.set_qform(qform, source.qform_code)
     image.set_sform(sform, source.sform_code)
-    nib.save(image, str(path))
+    save_nifti(image, path)
 
 
 def _shape3(shape: tuple[int, ...]) -> Shape3:

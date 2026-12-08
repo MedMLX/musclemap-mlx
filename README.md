@@ -26,7 +26,7 @@ Segment 113 whole-body muscle and bone structures in MRI or CT with MuscleMap v1
 
 | Model | Weights download | Peak MLX memory | Measured on |
 | :--- | ---: | ---: | :--- |
-| `musclemap` | 105 MB | 0.5 GB | 543×543×568 whole-body CT, 1.5 mm |
+| `musclemap` | 105 MB | 6.4 GB | 543×543×568 whole-body CT, 1.5 mm |
 
 ## Install
 
@@ -64,7 +64,13 @@ curl -L https://raw.githubusercontent.com/wasserth/TotalSegmentator/d89e47f73d24
 | `weights_path` | Optional folder containing `model.safetensors` |
 | `chunk_size` | Axial slices per independent pass; default 8, a value at least the depth runs one pass |
 | `overlap_percent` | Gaussian slice-window overlap, 0–99; default 90, as upstream |
+| `precision` | `source-fp32` (default) or `fast-fp16` |
 | `overwrite` | `False` by default; an existing mask is replaced only when `True` |
+
+| `precision` | Arithmetic |
+| :--- | :--- |
+| `source-fp32` (default) | Float32 network and normalization matching the upstream reference |
+| `fast-fp16` | Float16 network inference with float32 normalization and Gaussian blending |
 
 - **Units:** millimeters or unspecified (read as millimeters, as upstream); meter and
   micron headers are converted to millimeters. 4D images are rejected.
@@ -101,14 +107,14 @@ musclemap-mlx segment --image-path mri.nii.gz --output-dir out
 ```
 
 `segment` takes the arguments above as flags (`--image-path`, `--output-dir`,
-`--weights-path`, `--chunk-size`, `--overlap-percent`, `--overwrite` or `--no-overwrite`)
+`--weights-path`, `--chunk-size`, `--overlap-percent`, `--precision`, `--overwrite` or `--no-overwrite`)
 and prints the result as JSON.
 `musclemap-mlx download --model-dir musclemap-weights` exports a local copy of the weights.
 
 ### Limits
 
 Accuracy against manual segmentations was not measured. The
-[technical notes](https://huggingface.co/MedMLX/musclemap-mlx/blob/a80858be29d9d24a00ff53547303d1e6459d68e1/technical.md)
+[technical notes](https://github.com/MedMLX/musclemap-mlx/blob/dev/docs/technical.md)
 compare this port with the pinned MuscleMap v1.4 reference on CT and MRI.
 
 ## Use with MedMLX

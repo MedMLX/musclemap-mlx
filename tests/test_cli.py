@@ -37,6 +37,13 @@ def test_missing_segment_arguments_exit_two() -> None:
     assert caught.value.code == 2
 
 
+def test_segment_help_lists_precision(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as caught:
+        main(["segment", "--help"])
+    assert caught.value.code == 0
+    assert "--precision" in capsys.readouterr().out
+
+
 def test_short_revision_is_a_usage_error(tmp_path: Path) -> None:
     with pytest.raises(SystemExit) as caught:
         main(["download", "--revision", "abc", "--model-dir", str(tmp_path)])

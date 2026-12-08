@@ -143,7 +143,7 @@ _BILINEAR_ARGMAX_SOURCE = """
     float w10 = wx_v * (1.0f - wy_v) * inv10;
     float w11 = wx_v * wy_v * inv11;
 
-    const device float4* acc4 = (const device float4*)acc;
+    const device vec<T, 4>* acc4 = (const device vec<T, 4>*)acc;
     size_t off00 = (vx0 && vy0) ? (((size_t)(uint)ix0 * W_pad + (uint)iy0) * C4) : 0u;
     size_t off01 = (vx0 && vy1) ? (((size_t)(uint)ix0 * W_pad + (uint)iy1) * C4) : 0u;
     size_t off10 = (vx1 && vy0) ? (((size_t)(uint)ix1 * W_pad + (uint)iy0) * C4) : 0u;
@@ -152,10 +152,10 @@ _BILINEAR_ARGMAX_SOURCE = """
     float best_val = 0.0f;
     uint best_c = 0u;
     for (uint c4 = 0; c4 < C4_valid; ++c4) {
-        float4 v00 = (vx0 && vy0) ? acc4[off00 + c4] : float4(0.0f);
-        float4 v01 = (vx0 && vy1) ? acc4[off01 + c4] : float4(0.0f);
-        float4 v10 = (vx1 && vy0) ? acc4[off10 + c4] : float4(0.0f);
-        float4 v11 = (vx1 && vy1) ? acc4[off11 + c4] : float4(0.0f);
+        float4 v00 = (vx0 && vy0) ? float4(acc4[off00 + c4]) : float4(0.0f);
+        float4 v01 = (vx0 && vy1) ? float4(acc4[off01 + c4]) : float4(0.0f);
+        float4 v10 = (vx1 && vy0) ? float4(acc4[off10 + c4]) : float4(0.0f);
+        float4 v11 = (vx1 && vy1) ? float4(acc4[off11 + c4]) : float4(0.0f);
         float4 val = w00 * v00 + w01 * v01 + w10 * v10 + w11 * v11;
         uint base_c = c4 << 2;
         float vals[4] = {val.x, val.y, val.z, val.w};
@@ -273,7 +273,7 @@ def infer_volume(
     if effective >= depth:
         prepared = preprocess(data, affine, spec)
         labels = _infer_prepared(prepared, spec, network, overlap)
-        return keep_largest_components(labels), effective, False
+        return keep_largest_components(labels, inplace=True), effective, False
 
     def prepare_chunk(start: int, end: int) -> PreparedVolume:
         if source_volume is None:
@@ -297,7 +297,7 @@ def infer_volume(
                     "MuscleMap chunk labels do not match the requested slice range"
                 )
             full[..., start:end] = labels
-    return keep_largest_components(full), effective, True
+    return keep_largest_components(full, inplace=True), effective, True
 
 
 def _scan_windows(height: int, width: int, overlap: float) -> list[tuple[slice, slice]]:
@@ -388,6 +388,7 @@ def _infer_prepared(
                         acc, slice_counts, x0_mx, x1_mx, wx_mx, y0_mx, y1_mx, wy_mx,
                         class_mx, bounds_mx,
                     ],
+                    template=[("T", acc.dtype)],
                     grid=(gx, gy, 1),
                     threadgroup=(16, 16, 1),
                     output_shapes=[(inv2d.oriented_h, inv2d.oriented_w)],
@@ -409,7 +410,8 @@ def _infer_prepared(
             mx.eval(ones_counts)
             for start in range(0, depth, SW_BATCH_SIZE):
                 end = min(start + SW_BATCH_SIZE, depth)
-                preds = network.forward_nhwc_padded(dev_chunk[start:end]).astype(mx.float32)
+                # Keep the network dtype until float32 interpolation.
+                preds = network.forward_nhwc_padded(dev_chunk[start:end])
                 pending_out = [
                     (start + offset, slice_result_mx(mx.contiguous(preds[offset]), ones_counts))
                     for offset in range(end - start)

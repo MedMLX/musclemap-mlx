@@ -20,119 +20,93 @@ if TYPE_CHECKING:
 
 type Precision = Literal["source-fp32", "fast-fp16"]
 _TOP_PADDED_CHANNELS = 128
-_INSTNORM_LEAKY_BIAS_SOURCE = f"""
+def _instnorm_source(*, with_residual: bool) -> str:
+    res_decl = (
+        "const device vec<T, 4>* res4 = (const device vec<T, 4>*)(res + (size_t)n * HW * C);"
+        if with_residual
+        else ""
+    )
+    res_add = "v += float4(res4[hw * C4 + c4]);" if with_residual else ""
+    return f"""
     uint c4 = thread_position_in_grid.x;
     uint n = thread_position_in_grid.z;
     uint tx = thread_position_in_threadgroup.x;
     uint ty = thread_position_in_threadgroup.y;
     uint C = inp_shape[3];
     uint C4 = C >> 2;
-    if (c4 >= C4) return;
+    bool valid = (c4 < C4);
     uint HW = inp_shape[1] * inp_shape[2];
 
     const device vec<T, 4>* in4 = (const device vec<T, 4>*)(inp + (size_t)n * HW * C);
     const device vec<T, 4>* b4_ptr = (const device vec<T, 4>*)bias;
+    {res_decl}
     device vec<T, 4>* out4 = (device vec<T, 4>*)(out + (size_t)n * HW * C);
 
-    float4 b4 = float4(b4_ptr[c4]);
+    float4 b4 = valid ? float4(b4_ptr[c4]) : float4(0.0f);
+    float4 shift = valid ? (float4(in4[c4]) + b4) : float4(0.0f);
     float4 s = float4(0.0f);
-    float4 ss = float4(0.0f);
-    for (uint hw = ty; hw < HW; hw += 32) {{
-        float4 v = float4(in4[hw * C4 + c4]) + b4;
-        s += v;
-        ss += v * v;
+    if (valid) {{
+        for (uint hw = ty; hw < HW; hw += 32) {{
+            s += (float4(in4[hw * C4 + c4]) + b4) - shift;
+        }}
     }}
 
-    threadgroup float4 sh_s[32][16];
-    threadgroup float4 sh_ss[32][16];
-    sh_s[ty][tx] = s;
-    sh_ss[ty][tx] = ss;
+    threadgroup float4 sh[32][16];
+    sh[ty][tx] = s;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint stride = 16; stride > 0; stride >>= 1) {{
         if (ty < stride) {{
-            sh_s[ty][tx] += sh_s[ty + stride][tx];
-            sh_ss[ty][tx] += sh_ss[ty + stride][tx];
+            sh[ty][tx] += sh[ty + stride][tx];
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }}
+
+    float inv_hw = 1.0f / (float)HW;
+    if (ty == 0) {{
+        sh[0][tx] *= inv_hw;
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float4 mean_rel = sh[0][tx];
+    float4 ss = float4(0.0f);
+    if (valid) {{
+        for (uint hw = ty; hw < HW; hw += 32) {{
+            float4 d = ((float4(in4[hw * C4 + c4]) + b4) - shift) - mean_rel;
+            ss += d * d;
+        }}
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    sh[ty][tx] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint stride = 16; stride > 0; stride >>= 1) {{
+        if (ty < stride) {{
+            sh[ty][tx] += sh[ty + stride][tx];
         }}
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }}
 
     if (ty == 0) {{
-        float inv_hw = 1.0f / (float)HW;
-        float4 mean = sh_s[0][tx] * inv_hw;
-        float4 var = max(sh_ss[0][tx] * inv_hw - mean * mean, float4(0.0f));
-        sh_s[0][tx] = mean;
-        sh_ss[0][tx] = rsqrt(var + {INSTANCE_NORM_EPS}f);
+        sh[0][tx] = rsqrt(sh[0][tx] * inv_hw + {INSTANCE_NORM_EPS}f);
     }}
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float4 mean = sh_s[0][tx];
-    float4 inv_std = sh_ss[0][tx];
-    for (uint hw = ty; hw < HW; hw += 32) {{
-        float4 v = float4(in4[hw * C4 + c4]) + b4;
-        v = (v - mean) * inv_std;
-        v = select(v * {LEAKY_SLOPE}f, v, v >= 0.0f);
-        out4[hw * C4 + c4] = vec<T, 4>(v);
-    }}
-"""
-
-_INSTNORM_LEAKY_BIAS_RES_SOURCE = f"""
-    uint c4 = thread_position_in_grid.x;
-    uint n = thread_position_in_grid.z;
-    uint tx = thread_position_in_threadgroup.x;
-    uint ty = thread_position_in_threadgroup.y;
-    uint C = inp_shape[3];
-    uint C4 = C >> 2;
-    if (c4 >= C4) return;
-    uint HW = inp_shape[1] * inp_shape[2];
-
-    const device vec<T, 4>* in4 = (const device vec<T, 4>*)(inp + (size_t)n * HW * C);
-    const device vec<T, 4>* b4_ptr = (const device vec<T, 4>*)bias;
-    const device vec<T, 4>* res4 = (const device vec<T, 4>*)(res + (size_t)n * HW * C);
-    device vec<T, 4>* out4 = (device vec<T, 4>*)(out + (size_t)n * HW * C);
-
-    float4 b4 = float4(b4_ptr[c4]);
-    float4 s = float4(0.0f);
-    float4 ss = float4(0.0f);
-    for (uint hw = ty; hw < HW; hw += 32) {{
-        float4 v = float4(in4[hw * C4 + c4]) + b4;
-        s += v;
-        ss += v * v;
-    }}
-
-    threadgroup float4 sh_s[32][16];
-    threadgroup float4 sh_ss[32][16];
-    sh_s[ty][tx] = s;
-    sh_ss[ty][tx] = ss;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    for (uint stride = 16; stride > 0; stride >>= 1) {{
-        if (ty < stride) {{
-            sh_s[ty][tx] += sh_s[ty + stride][tx];
-            sh_ss[ty][tx] += sh_ss[ty + stride][tx];
+    if (valid) {{
+        float4 inv_std = sh[0][tx];
+        for (uint hw = ty; hw < HW; hw += 32) {{
+            float4 v = ((float4(in4[hw * C4 + c4]) + b4) - shift) - mean_rel;
+            v *= inv_std;
+            v = select(v * {LEAKY_SLOPE}f, v, v >= 0.0f);
+            {res_add}
+            out4[hw * C4 + c4] = vec<T, 4>(v);
         }}
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }}
-
-    if (ty == 0) {{
-        float inv_hw = 1.0f / (float)HW;
-        float4 mean = sh_s[0][tx] * inv_hw;
-        float4 var = max(sh_ss[0][tx] * inv_hw - mean * mean, float4(0.0f));
-        sh_s[0][tx] = mean;
-        sh_ss[0][tx] = rsqrt(var + {INSTANCE_NORM_EPS}f);
-    }}
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    float4 mean = sh_s[0][tx];
-    float4 inv_std = sh_ss[0][tx];
-    for (uint hw = ty; hw < HW; hw += 32) {{
-        float4 v = float4(in4[hw * C4 + c4]) + b4;
-        v = (v - mean) * inv_std;
-        v = select(v * {LEAKY_SLOPE}f, v, v >= 0.0f);
-        v += float4(res4[hw * C4 + c4]);
-        out4[hw * C4 + c4] = vec<T, 4>(v);
     }}
 """
+
+
+_INSTNORM_LEAKY_BIAS_SOURCE = _instnorm_source(with_residual=False)
+_INSTNORM_LEAKY_BIAS_RES_SOURCE = _instnorm_source(with_residual=True)
 
 _COL2IM_S2_SOURCE = """
     uint c4 = thread_position_in_grid.x;
@@ -360,13 +334,15 @@ class MuscleMapUNet:
         channels = int(x.shape[3])
         if channels >= 64 and channels % 4 == 0:
             contiguous = self.mx.contiguous(x)
+            c4 = channels // 4
             tg_x = 8 if channels <= 128 else 16
+            grid_x = ((c4 + tg_x - 1) // tg_x) * tg_x
             if residual is not None and self._instnorm_res_kernel is not None:
                 res_contig = self.mx.contiguous(residual)
                 return self._instnorm_res_kernel(
                     inputs=[contiguous, bias, res_contig],
                     template=[("T", contiguous.dtype)],
-                    grid=(channels // 4, 32, int(contiguous.shape[0])),
+                    grid=(grid_x, 32, int(contiguous.shape[0])),
                     threadgroup=(tg_x, 32, 1),
                     output_shapes=[contiguous.shape],
                     output_dtypes=[contiguous.dtype],
@@ -375,7 +351,7 @@ class MuscleMapUNet:
                 return self._instnorm_kernel(
                     inputs=[contiguous, bias],
                     template=[("T", contiguous.dtype)],
-                    grid=(channels // 4, 32, int(contiguous.shape[0])),
+                    grid=(grid_x, 32, int(contiguous.shape[0])),
                     threadgroup=(tg_x, 32, 1),
                     output_shapes=[contiguous.shape],
                     output_dtypes=[contiguous.dtype],
