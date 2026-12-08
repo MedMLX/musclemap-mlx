@@ -7,8 +7,10 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
 import numpy as np
+from medmlx_core.sliding_window import compute_importance_map, dense_patch_slices
 from medmlx_core.transforms import axis_codes, orient
 from medmlx_core.typing import MetalKernel, MlxRuntime
+from medmlx_core.volumes import Volume
 
 from musclemap_mlx.config import ModelSpec
 from musclemap_mlx.geometry import (
@@ -16,7 +18,6 @@ from musclemap_mlx.geometry import (
     Float64Array,
     Int16Array,
     PreparedVolume,
-    ReadVolume,
     axis_aligned_inverse_2d,
     keep_largest_components,
     preprocess,
@@ -225,7 +226,7 @@ def infer_volume(
     *,
     chunk_size: int | None = None,
     overlap_percent: int = 90,
-    source_volume: ReadVolume | None = None,
+    source_volume: Volume[np.float32] | None = None,
 ) -> tuple[Int16Array, int, bool]:
     """Segment one reader-grid volume and return labels plus chunking facts.
 
@@ -273,39 +274,48 @@ def infer_volume(
         labels = _infer_prepared(prepared, spec, network, overlap)
         return keep_largest_components(labels, inplace=True), effective, False
 
-    def prepare_chunk(start: int, end: int) -> PreparedVolume:
-        if source_volume is None:
-            chunk_data, chunk_affine = np.ascontiguousarray(data[..., start:end]), affine
-        else:
-            chunk = read_chunk(source_volume, start, end)
-            chunk_data, chunk_affine = chunk.data, chunk.affine
-        return preprocess(chunk_data, chunk_affine, spec)
+    def load_chunk(start: int, end: int) -> tuple[Float32Array, Float64Array]:
+        assert source_volume is not None
+        chunk = read_chunk(source_volume, start, end)
+        return chunk.data, chunk.affine
 
     full = np.zeros(data.shape, dtype=np.int16)
     ranges = [(start, min(start + effective, depth)) for start in range(0, depth, effective)]
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        pending: Future[PreparedVolume] = executor.submit(prepare_chunk, *ranges[0])
-        for index, (start, end) in enumerate(ranges):
-            prepared = pending.result()
-            if index + 1 < len(ranges):
-                pending = executor.submit(prepare_chunk, *ranges[index + 1])
+    # Prefetch only host NIfTI chunk reads in the worker thread; Metal preprocess() stays on main.
+    if source_volume is None:
+        for start, end in ranges:
+            prepared = preprocess(np.ascontiguousarray(data[..., start:end]), affine, spec)
             labels = _infer_prepared(prepared, spec, network, overlap)
             if labels.shape != (data.shape[0], data.shape[1], end - start):
                 raise RuntimeError(
                     "MuscleMap chunk labels do not match the requested slice range"
                 )
             full[..., start:end] = labels
+    else:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            pending: Future[tuple[Float32Array, Float64Array]] = executor.submit(
+                load_chunk, *ranges[0]
+            )
+            for index, (start, end) in enumerate(ranges):
+                chunk_data, chunk_affine = pending.result()
+                if index + 1 < len(ranges):
+                    pending = executor.submit(load_chunk, *ranges[index + 1])
+                prepared = preprocess(chunk_data, chunk_affine, spec)
+                labels = _infer_prepared(prepared, spec, network, overlap)
+                if labels.shape != (data.shape[0], data.shape[1], end - start):
+                    raise RuntimeError(
+                        "MuscleMap chunk labels do not match the requested slice range"
+                    )
+                full[..., start:end] = labels
     return keep_largest_components(full, inplace=True), effective, True
 
 
-def _scan_windows(height: int, width: int, overlap: float) -> list[tuple[slice, slice]]:
+def slice_windows(height: int, width: int, overlap: float) -> list[tuple[slice, slice]]:
+    """Return 2D sliding-window slices using ``medmlx_core.sliding_window.dense_patch_slices``."""
     step_y = SLICE_ROI if height == SLICE_ROI else max(int(SLICE_ROI * (1 - overlap)), 1)
     step_x = SLICE_ROI if width == SLICE_ROI else max(int(SLICE_ROI * (1 - overlap)), 1)
-    count_y = (height - SLICE_ROI + step_y - 1) // step_y + 1 if step_y else 1
-    count_x = (width - SLICE_ROI + step_x - 1) // step_x + 1 if step_x else 1
-    ys = [min(index * step_y, height - SLICE_ROI) for index in range(count_y)]
-    xs = [min(index * step_x, width - SLICE_ROI) for index in range(count_x)]
-    return [(slice(y, y + SLICE_ROI), slice(x, x + SLICE_ROI)) for y in ys for x in xs]
+    windows = dense_patch_slices((height, width), (SLICE_ROI, SLICE_ROI), (step_y, step_x))
+    return [(ys, xs) for ys, xs in windows]
 
 
 def _infer_prepared(
@@ -314,16 +324,13 @@ def _infer_prepared(
     network: MuscleMapUNet,
     overlap: float,
 ) -> Int16Array:
-    from medmlx_core.sliding_window import compute_importance_map
-
     mx = network.mx
     kernels = _kernels(mx)
     geometry = prepared.geometry
     h_pad, w_pad, depth = geometry.padded_shape
     channels = spec.out_channels
-    inputs_dhwc = np.ascontiguousarray(np.moveaxis(prepared.data, (0, 3), (3, 0)), dtype=np.float32)
 
-    windows = _scan_windows(h_pad, w_pad, overlap)
+    windows = slice_windows(h_pad, w_pad, overlap)
     importance = np.asarray(
         compute_importance_map(
             (SLICE_ROI, SLICE_ROI), "gaussian", GAUSSIAN_SIGMA_SCALE, np.float32
@@ -336,7 +343,8 @@ def _infer_prepared(
 
     inv2d = axis_aligned_inverse_2d(geometry)
     with mx.stream(mx.gpu):
-        dev_chunk = mx.array(inputs_dhwc, dtype=mx.float32)
+        # Transpose on device to (D, H_pad, W_pad, 1) without a full host copy.
+        dev_chunk = mx.transpose(mx.array(prepared.data, dtype=mx.float32), (3, 1, 2, 0))
         weights_mx = mx.array(importance, dtype=mx.float32)
         counts_mx = mx.array(counts_np, dtype=mx.float32)
         mx.eval(dev_chunk, weights_mx, counts_mx)
@@ -360,7 +368,7 @@ def _infer_prepared(
                 dtype=mx.int32,
             )
             mx.eval(x0_mx, x1_mx, wx_mx, y0_mx, y1_mx, wy_mx, class_mx, bounds_mx)
-            oriented_labels = np.empty(geometry.oriented_shape, dtype=np.int16)
+            oriented_labels = np.zeros(geometry.oriented_shape, dtype=np.int16)
             oblique_logits: Float32Array | None = None
         else:
             x0_mx = x1_mx = wx_mx = y0_mx = y1_mx = wy_mx = class_mx = bounds_mx = None
@@ -398,7 +406,9 @@ def _infer_prepared(
         def commit_slice(slice_idx: int, out_mx: array) -> None:
             if inv2d is not None:
                 assert oriented_labels is not None
-                oriented_labels[:, :, slice_idx] = np.asarray(out_mx, dtype=np.int16)
+                oriented_labels[:, :, inv2d.crop_start_d + slice_idx] = np.asarray(
+                    out_mx, dtype=np.int16
+                )
             else:
                 assert oblique_logits is not None
                 oblique_logits[:, :, :, slice_idx] = np.asarray(out_mx, dtype=np.float32)
@@ -406,17 +416,30 @@ def _infer_prepared(
         if len(windows) == 1 and h_pad == SLICE_ROI and w_pad == SLICE_ROI:
             ones_counts = mx.ones((SLICE_ROI, SLICE_ROI), dtype=mx.float32)
             mx.eval(ones_counts)
-            for start in range(0, depth, SW_BATCH_SIZE):
-                end = min(start + SW_BATCH_SIZE, depth)
-                # Keep the network dtype until float32 interpolation.
-                preds = network.forward_nhwc_padded(dev_chunk[start:end])
-                pending_out = [
-                    (start + offset, slice_result_mx(mx.contiguous(preds[offset]), ones_counts))
-                    for offset in range(end - start)
-                ]
-                mx.eval([item[1] for item in pending_out])
-                for slice_idx, out_mx in pending_out:
-                    commit_slice(slice_idx, out_mx)
+            pending_single: list[tuple[int, array]] | None = None
+            try:
+                for start in range(0, depth, SW_BATCH_SIZE):
+                    end = min(start + SW_BATCH_SIZE, depth)
+                    # Keep the network dtype until float32 interpolation.
+                    preds = network.forward_nhwc_padded(dev_chunk[start:end])
+                    pending_out = [
+                        (start + offset, slice_result_mx(preds[offset], ones_counts))
+                        for offset in range(end - start)
+                    ]
+                    mx.async_eval([item[1] for item in pending_out])
+                    if pending_single is not None:
+                        mx.eval([item[1] for item in pending_single])
+                        for slice_idx, out_mx in pending_single:
+                            commit_slice(slice_idx, out_mx)
+                    pending_single = pending_out
+                if pending_single is not None:
+                    mx.eval([item[1] for item in pending_single])
+                    for slice_idx, out_mx in pending_single:
+                        commit_slice(slice_idx, out_mx)
+                    pending_single = None
+            finally:
+                if pending_single is not None:
+                    mx.eval([item[1] for item in pending_single])
         else:
             all_coords = np.array(
                 [[d, ys.start, xs.start] for d in range(depth) for ys, xs in windows],
@@ -426,60 +449,77 @@ def _infer_prepared(
             remaining = [total_windows] * depth
             active_acc: dict[int, array] = {}
             blend_gy = ((w_pad + 7) // 8) * 8
-            for batch_start in range(0, len(all_coords), SW_BATCH_SIZE):
-                batch_end = min(batch_start + SW_BATCH_SIZE, len(all_coords))
-                batch_np = all_coords[batch_start:batch_end]
-                batch_len = int(batch_np.shape[0])
-                coords_3d = mx.array(batch_np, dtype=mx.int32)
-                patches = kernels.extract(
-                    inputs=[dev_chunk, coords_3d],
-                    grid=(SLICE_ROI, SLICE_ROI, batch_len),
-                    threadgroup=(16, 16, 1),
-                    output_shapes=[(batch_len, SLICE_ROI, SLICE_ROI, 1)],
-                    output_dtypes=[mx.float32],
-                )[0]
-                preds = network.forward_nhwc_padded(patches)
-                c_pad = int(preds.shape[3])
-                c4 = c_pad // 4
-                tg_x = min(c4, 32)
-                batch_done: list[tuple[int, array]] = []
-                run_start = 0
-                while run_start < batch_len:
-                    slice_idx = int(batch_np[run_start, 0])
-                    run_end = run_start + 1
-                    while run_end < batch_len and int(batch_np[run_end, 0]) == slice_idx:
-                        run_end += 1
-                    sub_preds = mx.contiguous(preds[run_start:run_end])
-                    sub_coords = mx.array(batch_np[run_start:run_end, 1:3], dtype=mx.int32)
-                    if slice_idx not in active_acc:
-                        active_acc[slice_idx] = kernels.blend_init(
-                            inputs=[sub_preds, weights_mx, sub_coords, counts_mx],
-                            template=[("T", preds.dtype)],
-                            grid=(c4, blend_gy, h_pad),
-                            threadgroup=(tg_x, 8, 1),
-                            output_shapes=[(h_pad, w_pad, c_pad)],
-                            output_dtypes=[mx.float32],
-                        )[0]
-                    else:
-                        active_acc[slice_idx] = kernels.blend_add(
-                            inputs=[active_acc[slice_idx], sub_preds, weights_mx, sub_coords],
-                            template=[("T", preds.dtype)],
-                            grid=(c4, blend_gy, h_pad),
-                            threadgroup=(tg_x, 8, 1),
-                            output_shapes=[(h_pad, w_pad, c_pad)],
-                            output_dtypes=[mx.float32],
-                        )[0]
-                    remaining[slice_idx] -= run_end - run_start
-                    if remaining[slice_idx] == 0:
-                        batch_done.append(
-                            (slice_idx, slice_result_mx(active_acc.pop(slice_idx), counts_mx))
-                        )
-                    run_start = run_end
-                to_eval = [item[1] for item in batch_done] + list(active_acc.values())
-                if to_eval:
-                    mx.eval(to_eval)
-                for slice_idx, out_mx in batch_done:
-                    commit_slice(slice_idx, out_mx)
+            pending_multi: tuple[list[array], list[tuple[int, array]]] | None = None
+            try:
+                for batch_start in range(0, len(all_coords), SW_BATCH_SIZE):
+                    batch_end = min(batch_start + SW_BATCH_SIZE, len(all_coords))
+                    batch_np = all_coords[batch_start:batch_end]
+                    batch_len = int(batch_np.shape[0])
+                    coords_3d = mx.array(batch_np, dtype=mx.int32)
+                    patches = kernels.extract(
+                        inputs=[dev_chunk, coords_3d],
+                        grid=(SLICE_ROI, SLICE_ROI, batch_len),
+                        threadgroup=(16, 16, 1),
+                        output_shapes=[(batch_len, SLICE_ROI, SLICE_ROI, 1)],
+                        output_dtypes=[mx.float32],
+                    )[0]
+                    preds = network.forward_nhwc_padded(patches)
+                    c_pad = int(preds.shape[3])
+                    c4 = c_pad // 4
+                    tg_x = min(c4, 32)
+                    batch_done: list[tuple[int, array]] = []
+                    run_start = 0
+                    while run_start < batch_len:
+                        slice_idx = int(batch_np[run_start, 0])
+                        run_end = run_start + 1
+                        while run_end < batch_len and int(batch_np[run_end, 0]) == slice_idx:
+                            run_end += 1
+                        sub_preds = preds[run_start:run_end]
+                        sub_coords = mx.array(batch_np[run_start:run_end, 1:3], dtype=mx.int32)
+                        if slice_idx not in active_acc:
+                            active_acc[slice_idx] = kernels.blend_init(
+                                inputs=[sub_preds, weights_mx, sub_coords, counts_mx],
+                                template=[("T", preds.dtype)],
+                                grid=(c4, blend_gy, h_pad),
+                                threadgroup=(tg_x, 8, 1),
+                                output_shapes=[(h_pad, w_pad, c_pad)],
+                                output_dtypes=[mx.float32],
+                            )[0]
+                        else:
+                            active_acc[slice_idx] = kernels.blend_add(
+                                inputs=[active_acc[slice_idx], sub_preds, weights_mx, sub_coords],
+                                template=[("T", preds.dtype)],
+                                grid=(c4, blend_gy, h_pad),
+                                threadgroup=(tg_x, 8, 1),
+                                output_shapes=[(h_pad, w_pad, c_pad)],
+                                output_dtypes=[mx.float32],
+                            )[0]
+                        remaining[slice_idx] -= run_end - run_start
+                        if remaining[slice_idx] == 0:
+                            batch_done.append(
+                                (slice_idx, slice_result_mx(active_acc.pop(slice_idx), counts_mx))
+                            )
+                        run_start = run_end
+                    to_eval = [item[1] for item in batch_done] + list(active_acc.values())
+                    if to_eval:
+                        mx.async_eval(to_eval)
+                    if pending_multi is not None:
+                        prev_eval, prev_done = pending_multi
+                        if prev_eval:
+                            mx.eval(prev_eval)
+                        for slice_idx, out_mx in prev_done:
+                            commit_slice(slice_idx, out_mx)
+                    pending_multi = (to_eval, batch_done)
+                if pending_multi is not None:
+                    prev_eval, prev_done = pending_multi
+                    if prev_eval:
+                        mx.eval(prev_eval)
+                    for slice_idx, out_mx in prev_done:
+                        commit_slice(slice_idx, out_mx)
+                    pending_multi = None
+            finally:
+                if pending_multi is not None and pending_multi[0]:
+                    mx.eval(pending_multi[0])
 
     if oriented_labels is not None:
         original, _ = orient(

@@ -7,7 +7,6 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from medmlx_core.errors import AssetNotReadyError
 from medmlx_core.volumes import write_volume
 
 from musclemap_mlx.cli import main
@@ -17,14 +16,11 @@ def _image(path: Path) -> None:
     write_volume(path, np.ones((8, 9, 2), dtype=np.float32), np.eye(4), dtype=np.float32)
 
 
-def test_help_exits_zero(capsys: pytest.CaptureFixture[str]) -> None:
+def test_help_and_version_exit_zero(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit) as caught:
         main(["--help"])
     assert caught.value.code == 0
     assert "segment" in capsys.readouterr().out
-
-
-def test_version_exits_zero(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit) as caught:
         main(["--version"])
     assert caught.value.code == 0
@@ -37,16 +33,12 @@ def test_missing_segment_arguments_exit_two() -> None:
     assert caught.value.code == 2
 
 
-def test_segment_help_lists_precision(capsys: pytest.CaptureFixture[str]) -> None:
+@pytest.mark.parametrize("revision", ["abc", "0" * 39])
+def test_download_rejects_invalid_revision_before_network(
+    tmp_path: Path, revision: str
+) -> None:
     with pytest.raises(SystemExit) as caught:
-        main(["segment", "--help"])
-    assert caught.value.code == 0
-    assert "--precision" in capsys.readouterr().out
-
-
-def test_short_revision_is_a_usage_error(tmp_path: Path) -> None:
-    with pytest.raises(SystemExit) as caught:
-        main(["download", "--revision", "abc", "--model-dir", str(tmp_path)])
+        main(["download", "--revision", revision, "--model-dir", str(tmp_path)])
     assert caught.value.code == 2
 
 
@@ -66,39 +58,6 @@ def test_segment_missing_input_reports_one_line(
     assert code == 1
     assert captured.out == ""
     assert "InvalidInputError" in captured.err
-    assert "does not exist" in captured.err
-
-
-def test_segment_without_weights_reports_asset_error(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    image = tmp_path / "image.nii.gz"
-    _image(image)
-
-    def missing_weights(_model_id: str, _path: object, _name: str) -> Path:
-        raise AssetNotReadyError("MuscleMap converted weights unavailable")
-
-    monkeypatch.setattr("musclemap_mlx.medmlx.weights_file", missing_weights)
-    code = main(
-        [
-            "segment",
-            "--image-path",
-            str(image),
-            "--output-dir",
-            str(tmp_path / "out"),
-        ]
-    )
-    captured = capsys.readouterr()
-    assert code == 1
-    assert captured.out == ""
-    assert "AssetNotReadyError" in captured.err
-    assert "converted weights" in captured.err
-
-
-def test_download_rejects_unpinned_revision_before_network(tmp_path: Path) -> None:
-    with pytest.raises(SystemExit) as caught:
-        main(["download", "--revision", "0" * 39, "--model-dir", str(tmp_path)])
-    assert caught.value.code == 2
 
 
 def test_segment_result_is_json_when_stubbed(

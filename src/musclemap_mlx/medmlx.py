@@ -116,15 +116,16 @@ def run(
         MissingDependencyError: MLX or its Metal device is unavailable.
     """
     import numpy as np
-    from medmlx_core.files import publish
+    from medmlx_core.files import input_file, output_targets, publish
     from medmlx_core.transforms import axis_codes
+    from medmlx_core.volumes import read_monai_volume
 
-    from musclemap_mlx.geometry import read_nifti, write_mask
+    from musclemap_mlx.geometry import write_mask
 
     started = time.perf_counter()
-    source = _require_nifti(image_path)
-    if not isinstance(cast(object, overwrite), bool):
-        raise InvalidInputError("overwrite must be true or false")
+    source = input_file("image_path", image_path)
+    if not source.name.endswith((".nii", ".nii.gz")):
+        raise InvalidInputError(f"image_path must be a .nii or .nii.gz file: {source}")
     if isinstance(cast(object, chunk_size), bool) or (
         chunk_size is not None
         and (not isinstance(cast(object, chunk_size), int) or chunk_size < 1)
@@ -138,17 +139,10 @@ def run(
         raise InvalidInputError("overlap_percent must be in [0, 99]")
     if precision not in _PRECISIONS:
         raise InvalidInputError(f"precision must be one of {', '.join(_PRECISIONS)}")
-    directory = Path(output_dir).expanduser().absolute()
-    if directory.exists() and not directory.is_dir():
-        raise InvalidInputError(f"output_dir is not a directory: {directory}")
-    mask_path = directory / OUTPUT_NAME
-    if mask_path.exists() and not overwrite:
-        raise InvalidInputError(f"{mask_path} already exists; pass overwrite=true to replace it")
-    if mask_path.exists() and mask_path.samefile(source):
-        raise InvalidInputError("MuscleMap output must differ from the input image")
-    if mask_path.resolve() == source.resolve():
-        raise InvalidInputError("MuscleMap output must differ from the input image")
-    volume = read_nifti(source)
+    mask_path = output_targets(
+        output_dir, {"mask": OUTPUT_NAME}, overwrite=overwrite, inputs=[source]
+    )["mask"]
+    volume = read_monai_volume(source)
     weights = weights_file(MODEL_ID, weights_path, CONVERTED_NAME)
     spec = _load_spec(weights)
     mx = cast(MlxRuntime, import_mlx())
@@ -173,7 +167,7 @@ def run(
     if not set(label_ids.tolist()) <= set(spec.class_labels):
         raise ModelExecutionError("MuscleMap produced labels outside the published ID table")
     try:
-        publish({mask_path: lambda staged: write_mask(staged, labels, volume.source)})
+        publish({mask_path: lambda staged: write_mask(staged, labels, volume)})
     except OSError as error:
         raise ModelExecutionError(f"Could not write MuscleMap mask: {error}") from error
     counts = {
@@ -211,15 +205,6 @@ def run(
             "requires_human_review": True,
         },
     }
-
-
-def _require_nifti(path: str | os.PathLike[str]) -> Path:
-    source = Path(path).expanduser().absolute()
-    if not source.name.endswith((".nii", ".nii.gz")):
-        raise InvalidInputError(f"image_path must be a .nii or .nii.gz file: {source}")
-    if not source.is_file():
-        raise InvalidInputError(f"image_path does not exist: {source}")
-    return source
 
 
 def _load_spec(weights: Path) -> ModelSpec:

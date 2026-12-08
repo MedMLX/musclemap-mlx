@@ -7,15 +7,13 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
-from medmlx_core.volumes import read_volume
+from medmlx_core.volumes import read_monai_volume, read_volume
 
 from musclemap_mlx.config import default_spec
 from musclemap_mlx.geometry import (
-    discretize,
-    invert_logits,
+    axis_aligned_inverse_2d,
     keep_largest_components,
     preprocess,
-    read_nifti,
 )
 
 if TYPE_CHECKING:
@@ -57,7 +55,7 @@ def test_reader_rectifies_uncoded_qform_like_monai(
         qform_code=0,
         zooms=(2.5, 2.5, 3.0),
     )
-    assert np.array_equal(read_nifti(path).affine, read_volume(path).qform)
+    assert np.array_equal(read_monai_volume(path).affine, read_volume(path).qform)
 
 
 def test_empty_foreground_is_rejected() -> None:
@@ -65,41 +63,29 @@ def test_empty_foreground_is_rejected() -> None:
         preprocess(np.zeros((16, 16, 2), dtype=np.float32), np.eye(4), default_spec())
 
 
-@pytest.mark.parametrize("spacing", [(1.0, 1.0, 1.0), (-1.5, 0.75, 2.5)])
-def test_inverse_logits_restores_the_reader_grid(spacing: tuple[float, float, float]) -> None:
-    data, affine = _phantom()
-    affine[:3, :3] = np.diag(spacing)
+def test_axis_aligned_inverse_2d_handles_z_crops() -> None:
+    data = np.zeros((32, 32, 6), dtype=np.float32)
+    data[10:22, 11:23, 2:4] = 10.0
+    affine = np.diag((-1.5, 0.75, 2.5, 1.0))
     prepared = preprocess(data, affine, default_spec())
     geometry = prepared.geometry
-    assert geometry.crop_start == (0, 0, 0)
-    assert geometry.crop_shape == geometry.spaced_shape
-    h, w, d = np.indices(geometry.padded_shape, dtype=np.float32)
-    # Distinct channel ramps expose swapped channels and incomplete worker writes.
-    logits = np.stack([h + 2 * w + 4 * d + 16 * c for c in range(12)])
-    inverted = invert_logits(logits, geometry)
-    source_h, source_w, source_d = np.indices(data.shape, dtype=np.float32)
-    if spacing[0] < 0:
-        source_h = data.shape[0] - 1 - source_h
-    source_h = np.minimum(source_h * abs(spacing[0]), geometry.spaced_shape[0] - 1)
-    source_w = np.minimum(source_w * spacing[1], geometry.spaced_shape[1] - 1)
-    expected = np.stack([
-        source_h + 2 * source_w + 4 * source_d + 16 * c for c in range(12)
-    ])
-    assert np.array_equal(inverted, expected)
-    assert inverted.dtype == np.float32
-
-
-def test_discretize_uses_original_anatomical_ids() -> None:
-    spec = default_spec()
-    logits = np.zeros((114, 4, 5, 1), dtype=np.float32)
-    logits[0] = 1.0
-    logits[1, 1, 2, 0] = 5.0
-    logits[7, 3, 4, 0] = 5.0
-    labels = discretize(logits, spec)
-    assert labels.dtype == np.int16
-    assert labels[1, 2, 0] == spec.class_labels[1]
-    assert labels[3, 4, 0] == spec.class_labels[7]
-    assert labels[0, 0, 0] == 0
+    assert geometry.crop_start[2] == 0
+    # Use a tighter Z crop to verify axis_aligned_inverse_2d supports Z cropping.
+    z_cropped = type(geometry)(
+        original_shape=geometry.original_shape,
+        original_affine=geometry.original_affine,
+        oriented_shape=geometry.oriented_shape,
+        oriented_affine=geometry.oriented_affine,
+        spaced_shape=geometry.spaced_shape,
+        spaced_affine=geometry.spaced_affine,
+        crop_start=(geometry.crop_start[0], geometry.crop_start[1], 2),
+        crop_shape=(geometry.crop_shape[0], geometry.crop_shape[1], 2),
+        padded_shape=(geometry.padded_shape[0], geometry.padded_shape[1], 2),
+    )
+    inv2d = axis_aligned_inverse_2d(z_cropped)
+    assert inv2d is not None
+    assert inv2d.crop_start_d == 2
+    assert inv2d.crop_d == 2
 
 
 def test_largest_component_filter_keeps_one_region_per_label() -> None:

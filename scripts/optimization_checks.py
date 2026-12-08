@@ -7,9 +7,10 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 from medmlx_core.sliding_window import sliding_window_inference
+from medmlx_core.transforms import axis_codes, orient, spatial_resample
 
 from musclemap_mlx.config import CONVERTED_NAME, default_spec
-from musclemap_mlx.geometry import discretize, invert_logits, keep_largest_components, preprocess
+from musclemap_mlx.geometry import VolumeGeometry, keep_largest_components, preprocess
 from musclemap_mlx.pipeline import infer_volume
 from musclemap_mlx.weights import load_network
 
@@ -79,12 +80,29 @@ def pipeline_large(input_array: np.ndarray) -> np.ndarray:
     return labels
 
 
+def _invert_cpu(padded_logits: np.ndarray, geom: VolumeGeometry) -> np.ndarray:
+    cropped = padded_logits[
+        :, : geom.crop_shape[0], : geom.crop_shape[1], : geom.crop_shape[2]
+    ]
+    spaced = np.zeros((padded_logits.shape[0], *geom.spaced_shape), dtype=np.float32)
+    sh, sw, sd = geom.crop_start
+    ch, cw, cd = geom.crop_shape
+    spaced[:, sh : sh + ch, sw : sw + cw, sd : sd + cd] = cropped
+    oriented, _ = spatial_resample(
+        spaced, geom.spaced_affine, geom.oriented_affine, geom.oriented_shape
+    )
+    original, _ = orient(oriented, geom.oriented_affine, axis_codes(geom.original_affine))
+    return np.ascontiguousarray(original)
+
+
 def inverse_stage(padded_logits: np.ndarray) -> np.ndarray:
-    return invert_logits(padded_logits, geometry())
+    return _invert_cpu(padded_logits, geometry())
 
 
 def inverse_labels(padded_logits: np.ndarray) -> np.ndarray:
-    return discretize(invert_logits(padded_logits, geometry()), default_spec())
+    inverted = _invert_cpu(padded_logits, geometry())
+    mapping = np.asarray(default_spec().class_labels, dtype=np.int16)
+    return np.ascontiguousarray(mapping[np.argmax(inverted, axis=0).astype(np.int16, copy=False)])
 
 
 def component_stage(labels: np.ndarray) -> np.ndarray:

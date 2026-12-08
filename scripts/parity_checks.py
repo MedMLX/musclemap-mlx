@@ -12,9 +12,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
+from medmlx_core.transforms import axis_codes, orient, spatial_resample
 
 from musclemap_mlx.config import default_spec
-from musclemap_mlx.geometry import invert_logits, preprocess
+from musclemap_mlx.geometry import preprocess
 
 if TYPE_CHECKING:
     from mlx.core import array
@@ -62,8 +63,19 @@ def inverse_candidate(padded_logits: np.ndarray) -> np.ndarray:
     with np.load(reference_dir() / "preprocess.npz", allow_pickle=False) as fixture:
         data = fixture["input"]
         affine = fixture["loaded_affine"]
-    geometry = preprocess(data, affine, default_spec()).geometry
-    return invert_logits(padded_logits, geometry)
+    geom = preprocess(data, affine, default_spec()).geometry
+    cropped = padded_logits[
+        :, : geom.crop_shape[0], : geom.crop_shape[1], : geom.crop_shape[2]
+    ]
+    spaced = np.zeros((padded_logits.shape[0], *geom.spaced_shape), dtype=np.float32)
+    sh, sw, sd = geom.crop_start
+    ch, cw, cd = geom.crop_shape
+    spaced[:, sh : sh + ch, sw : sw + cw, sd : sd + cd] = cropped
+    oriented, _ = spatial_resample(
+        spaced, geom.spaced_affine, geom.oriented_affine, geom.oriented_shape
+    )
+    original, _ = orient(oriented, geom.oriented_affine, axis_codes(geom.original_affine))
+    return np.ascontiguousarray(original)
 
 
 def inverse_reference(padded_logits: np.ndarray) -> np.ndarray:

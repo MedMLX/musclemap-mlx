@@ -42,13 +42,7 @@ def load_network(
     return MuscleMapUNet(weights, spec, expected, mx=runtime, precision=precision)
 
 
-def weights_inventory(spec: ModelSpec) -> ParameterInventory:
-    """Expose the expected inventory for tests and conversion checks."""
-    return expected_parameters(spec)
-
-
 __all__ = [
     "MODEL_ID",
     "load_network",
-    "weights_inventory",
 ]

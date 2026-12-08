@@ -6,9 +6,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
-from medmlx_core.volumes import read_volume
+from medmlx_core.volumes import read_monai_volume, read_volume
 
-from musclemap_mlx.geometry import read_nifti, write_mask
+from musclemap_mlx.geometry import write_mask
 
 if TYPE_CHECKING:
     from conftest import SaveNifti
@@ -37,7 +37,7 @@ def test_write_mask_keeps_affine_forms_and_dtype(tmp_path: Path, save_nifti: Sav
     labels = np.zeros((6, 7, 2), dtype=np.int16)
     labels[2:4, 3:5, :] = 1101
     target = tmp_path / "mask.nii.gz"
-    write_mask(target, labels, read_nifti(image).source)
+    write_mask(target, labels, read_monai_volume(image))
     written = read_volume(target, dtype=None)
     assert np.array_equal(written.data, labels)
     assert int(written.header["datatype"]) == 4
@@ -63,7 +63,7 @@ def test_write_mask_preserves_distinct_source_forms(
     )
     target = tmp_path / "mask.nii.gz"
     labels = np.full((6, 7, 2), 8222, dtype=np.int16)
-    write_mask(target, labels, read_nifti(image).source)
+    write_mask(target, labels, read_monai_volume(image))
     written = read_volume(target, dtype=None)
     np.testing.assert_allclose(written.qform, qform, atol=1e-6, rtol=0)
     np.testing.assert_allclose(written.sform, AFFINE, atol=1e-6, rtol=0)

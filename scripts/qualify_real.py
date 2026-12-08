@@ -18,15 +18,37 @@ from pathlib import Path
 import numpy as np
 from medmlx_core.runtime import import_mlx
 from medmlx_core.sliding_window import sliding_window_inference
+from medmlx_core.transforms import axis_codes, orient, spatial_resample
 
-from musclemap_mlx.config import CONVERTED_NAME, load_model_config
+from musclemap_mlx.config import CONVERTED_NAME, ModelSpec, load_model_config
 from musclemap_mlx.geometry import (
-    discretize,
-    invert_logits,
+    VolumeGeometry,
     keep_largest_components,
     preprocess,
 )
 from musclemap_mlx.weights import load_network
+
+
+def _invert_and_discretize(
+    logits: np.ndarray, geometry: VolumeGeometry, spec: ModelSpec
+) -> tuple[np.ndarray, np.ndarray]:
+    cropped = logits[
+        :, : geometry.crop_shape[0], : geometry.crop_shape[1], : geometry.crop_shape[2]
+    ]
+    spaced = np.zeros((logits.shape[0], *geometry.spaced_shape), dtype=np.float32)
+    sh, sw, sd = geometry.crop_start
+    ch, cw, cd = geometry.crop_shape
+    spaced[:, sh : sh + ch, sw : sw + cw, sd : sd + cd] = cropped
+    oriented, _ = spatial_resample(
+        spaced, geometry.spaced_affine, geometry.oriented_affine, geometry.oriented_shape
+    )
+    original, _ = orient(
+        oriented, geometry.oriented_affine, axis_codes(geometry.original_affine)
+    )
+    inverted = np.ascontiguousarray(original)
+    mapping = np.asarray(spec.class_labels, dtype=np.int16)
+    labels = np.ascontiguousarray(mapping[np.argmax(inverted, axis=0).astype(np.int16, copy=False)])
+    return inverted, labels
 
 
 def _error(actual: np.ndarray, expected: np.ndarray) -> dict[str, object]:
@@ -66,9 +88,10 @@ def main() -> int:
                 mode="gaussian", sigma_scale=0.125, padding_mode="constant", cval=0.0,
                 sw_device="gpu", device="cpu", predictor_input="mlx",
             )
-            inverted = invert_logits(np.asarray(padded)[0], prepared.geometry)
+            inverted, labels = _invert_and_discretize(
+                np.asarray(padded)[0], prepared.geometry, spec
+            )
             restored_error = _error(inverted, fixture["inverted_logits"])
-            labels = discretize(inverted, spec)
             end = start + labels.shape[2]
             full[..., start:end] = labels
             chunks.append({

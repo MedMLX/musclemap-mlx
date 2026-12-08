@@ -198,6 +198,11 @@ class MuscleMapUNet:
     ) -> None:
         if precision not in ("source-fp32", "fast-fp16"):
             raise ValueError(f"Unsupported MuscleMap precision: {precision!r}")
+        out_channels = int(spec.out_channels)
+        if not 1 <= out_channels <= _TOP_PADDED_CHANNELS:
+            raise ValueError(
+                f"Expected out_channels in [1, {_TOP_PADDED_CHANNELS}], got {out_channels}"
+            )
         self.w = dict(weights)
         self.spec = spec
         self.inventory = inventory
@@ -220,7 +225,12 @@ class MuscleMapUNet:
         filters: dict[str, array] = {}
         biases: dict[str, array] = {}
         deconv_mm_weights: dict[str, array] = {}
-        pad_extra = _TOP_PADDED_CHANNELS - self.spec.out_channels
+        out_channels = int(self.spec.out_channels)
+        if not 1 <= out_channels <= _TOP_PADDED_CHANNELS:
+            raise ValueError(
+                f"Expected out_channels in [1, {_TOP_PADDED_CHANNELS}], got {out_channels}"
+            )
+        pad_extra = _TOP_PADDED_CHANNELS - out_channels
         for name, value in self.w.items():
             if name.endswith(".bias"):
                 bias = value
@@ -296,9 +306,7 @@ class MuscleMapUNet:
             h_out = h_in * 2
             w_out = w_in * 2
             flat = self.mx.reshape(x, (n * h_in * w_in, c_in))
-            cols = self.mx.contiguous(
-                self.mx.reshape(self.mx.matmul(flat, w_mm), (n, h_in, w_in, 9 * c_out))
-            )
+            cols = self.mx.reshape(self.mx.matmul(flat, w_mm), (n, h_in, w_in, 9 * c_out))
             c4 = c_out // 4
             tg_x = min(c4, 32)
             tg_y = 8 if w_out % 8 == 0 else (4 if w_out % 4 == 0 else 2)
@@ -333,28 +341,26 @@ class MuscleMapUNet:
     ) -> array:
         channels = int(x.shape[3])
         if channels >= 64 and channels % 4 == 0:
-            contiguous = self.mx.contiguous(x)
             c4 = channels // 4
             tg_x = 8 if channels <= 128 else 16
             grid_x = ((c4 + tg_x - 1) // tg_x) * tg_x
             if residual is not None and self._instnorm_res_kernel is not None:
-                res_contig = self.mx.contiguous(residual)
                 return self._instnorm_res_kernel(
-                    inputs=[contiguous, bias, res_contig],
-                    template=[("T", contiguous.dtype)],
-                    grid=(grid_x, 32, int(contiguous.shape[0])),
+                    inputs=[x, bias, residual],
+                    template=[("T", x.dtype)],
+                    grid=(grid_x, 32, int(x.shape[0])),
                     threadgroup=(tg_x, 32, 1),
-                    output_shapes=[contiguous.shape],
-                    output_dtypes=[contiguous.dtype],
+                    output_shapes=[x.shape],
+                    output_dtypes=[x.dtype],
                 )[0]
             if residual is None and self._instnorm_kernel is not None:
                 return self._instnorm_kernel(
-                    inputs=[contiguous, bias],
-                    template=[("T", contiguous.dtype)],
-                    grid=(grid_x, 32, int(contiguous.shape[0])),
+                    inputs=[x, bias],
+                    template=[("T", x.dtype)],
+                    grid=(grid_x, 32, int(x.shape[0])),
                     threadgroup=(tg_x, 32, 1),
-                    output_shapes=[contiguous.shape],
-                    output_dtypes=[contiguous.dtype],
+                    output_shapes=[x.shape],
+                    output_dtypes=[x.dtype],
                 )[0]
         y = self._activate(self._norm(x + bias))
         return y + residual if residual is not None else y

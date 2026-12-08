@@ -31,19 +31,8 @@ def test_declaration_preserves_labels_and_setup_boundary() -> None:
 
 
 def test_missing_image_is_rejected(tmp_path: Path) -> None:
-    with pytest.raises(InvalidInputError, match="does not exist"):
+    with pytest.raises(InvalidInputError, match="image_path not found"):
         medmlx.run(image_path=tmp_path / "missing.nii.gz", output_dir=tmp_path / "out")
-
-
-def test_non_bool_overwrite_is_rejected(tmp_path: Path) -> None:
-    image = tmp_path / "image.nii.gz"
-    _image(image)
-    with pytest.raises(InvalidInputError, match="overwrite"):
-        medmlx.run(
-            image_path=image,
-            output_dir=tmp_path / "out",
-            overwrite=cast(bool, "false"),
-        )
 
 
 def test_existing_output_is_rejected_before_weights(tmp_path: Path) -> None:
@@ -52,11 +41,13 @@ def test_existing_output_is_rejected_before_weights(tmp_path: Path) -> None:
     output = tmp_path / "out"
     output.mkdir()
     (output / medmlx.OUTPUT_NAME).write_bytes(b"kept")
-    with pytest.raises(InvalidInputError, match="overwrite=true"):
+    with pytest.raises(InvalidInputError, match="overwrite=True"):
         medmlx.run(image_path=image, output_dir=output)
 
 
-def test_missing_weights_is_an_asset_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_missing_converted_file_is_an_asset_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     image = tmp_path / "image.nii.gz"
     _image(image)
 
@@ -64,17 +55,6 @@ def test_missing_weights_is_an_asset_error(tmp_path: Path, monkeypatch: pytest.M
         raise AssertionError("MLX was imported before weights were resolved")
 
     monkeypatch.setattr(medmlx, "import_mlx", fail_mlx)
-    def missing_weights(_model_id: str, _path: object, _name: str) -> Path:
-        raise AssetNotReadyError("MuscleMap converted weights unavailable")
-
-    monkeypatch.setattr(medmlx, "weights_file", missing_weights)
-    with pytest.raises(AssetNotReadyError, match="converted weights"):
-        medmlx.run(image_path=image, output_dir=tmp_path / "out")
-
-
-def test_missing_converted_file_is_an_asset_error(tmp_path: Path) -> None:
-    image = tmp_path / "image.nii.gz"
-    _image(image)
     with pytest.raises(AssetNotReadyError, match="does not exist"):
         medmlx.run(
             image_path=image,

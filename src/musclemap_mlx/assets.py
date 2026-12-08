@@ -2,11 +2,7 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
-from typing import cast
-
-from musclemap_mlx.config import CONFIG_NAME, MODEL_ID
 
 ASSETS = {
     "contrast_agnostic_wholebody_model.pth": 104884148,
@@ -30,16 +26,3 @@ def verify_assets(folder: Path) -> dict[str, str]:
             raise ValueError(f"Unexpected size for {name}; expected {size} bytes")
         paths[name] = path.absolute().as_posix()
     return paths
-
-
-def inspect_assets(folder: Path) -> dict[str, object]:
-    """Check asset completeness and return the original configuration as JSON data."""
-    verify_assets(folder)
-    config = cast(object, json.loads((folder / CONFIG_NAME).read_text(encoding="utf-8")))
-    return {
-        "status": "assets-complete",
-        "model_id": MODEL_ID,
-        "record": "https://zenodo.org/records/21929873",
-        "configuration": config,
-        "checkpoint_deserialized": False,
-    }

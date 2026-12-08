@@ -5,10 +5,12 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
+import numpy.typing as npt
 import pytest
+from medmlx_core.transforms import axis_codes, orient, spatial_resample
 
 from musclemap_mlx.config import default_spec
-from musclemap_mlx.geometry import discretize, invert_logits, preprocess
+from musclemap_mlx.geometry import VolumeGeometry, preprocess
 
 pytestmark = pytest.mark.oracle
 
@@ -16,6 +18,33 @@ pytestmark = pytest.mark.oracle
 # ATen's vectorized sum. The raw spacing array is bitwise exact; normalization
 # can differ by one float32 reduction ulp on the rotated case.
 OBLIQUE_FLOAT32_TOL = 2e-7
+
+
+def _invert_cpu(
+    logits: npt.NDArray[np.float32], geometry: VolumeGeometry
+) -> npt.NDArray[np.float32]:
+    cropped = logits[
+        :,
+        : geometry.crop_shape[0],
+        : geometry.crop_shape[1],
+        : geometry.crop_shape[2],
+    ]
+    spaced = np.zeros((logits.shape[0], *geometry.spaced_shape), dtype=np.float32)
+    sh, sw, sd = geometry.crop_start
+    ch, cw, cd = geometry.crop_shape
+    spaced[:, sh : sh + ch, sw : sw + cw, sd : sd + cd] = cropped
+    oriented, _ = spatial_resample(
+        spaced,
+        geometry.spaced_affine,
+        geometry.oriented_affine,
+        geometry.oriented_shape,
+        mode="bilinear",
+        backend="numpy",
+    )
+    original, _ = orient(
+        oriented, geometry.oriented_affine, axis_codes(geometry.original_affine)
+    )
+    return np.ascontiguousarray(original)
 
 
 def test_preprocess_matches_recorded_monai_132(reference_dir: Path) -> None:
@@ -37,7 +66,7 @@ def test_inverse_logits_match_recorded_monai_132(reference_dir: Path) -> None:
         padded = fixture["padded_logits"]
         expected = fixture["inverted_logits"]
     prepared = preprocess(data, affine, default_spec())
-    inverted = invert_logits(padded, prepared.geometry)
+    inverted = _invert_cpu(padded, prepared.geometry)
     assert np.array_equal(inverted, expected)
 
 
@@ -64,7 +93,7 @@ def test_oblique_inverse_matches_recorded_monai_132(reference_dir: Path) -> None
         padded = fixture["padded_logits"]
         expected = fixture["inverted_logits"]
     prepared = preprocess(data, affine, default_spec())
-    inverted = invert_logits(padded, prepared.geometry)
+    inverted = _invert_cpu(padded, prepared.geometry)
     assert np.array_equal(inverted, expected)
 
 
@@ -72,5 +101,6 @@ def test_argmax_matches_recorded_pipeline_labels(reference_dir: Path) -> None:
     with np.load(reference_dir / "pipeline.npz", allow_pickle=False) as fixture:
         inverted = fixture["inverted_logits"]
         expected = fixture["labels_unfiltered"]
-    labels = discretize(inverted, default_spec())
+    mapping = np.asarray(default_spec().class_labels, dtype=np.int16)
+    labels = mapping[np.argmax(inverted, axis=0).astype(np.int16, copy=False)]
     assert np.array_equal(labels, expected)

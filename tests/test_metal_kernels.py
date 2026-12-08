@@ -177,11 +177,17 @@ def test_fast_fp16_pipeline_runs_single_multi_window_and_oblique(mx: MlxRuntime)
 
 
 def test_oblique_metal_argmax_matches_cpu_invert_logits(mx: MlxRuntime) -> None:
-    """Fused Metal oblique inverse argmax must match CPU invert_logits + discretize."""
+    """Fused Metal oblique inverse argmax must match CPU spatial_resample + argmax."""
     from medmlx_core.metal_resample import sample_volume
-    from medmlx_core.transforms import axis_codes, orient, resample_plan, spacing_grid
+    from medmlx_core.transforms import (
+        axis_codes,
+        orient,
+        resample_plan,
+        spacing_grid,
+        spatial_resample,
+    )
 
-    from musclemap_mlx.geometry import VolumeGeometry, discretize, invert_logits
+    from musclemap_mlx.geometry import VolumeGeometry
 
     _ = mx
     spec = default_spec()
@@ -224,8 +230,6 @@ def test_oblique_metal_argmax_matches_cpu_invert_logits(mx: MlxRuntime) -> None:
     rng = np.random.default_rng(2026)
     logits = rng.standard_normal((channels, *crop_shape)).astype(np.float32)
 
-    expected = discretize(invert_logits(logits, geometry), spec)
-
     spaced = np.zeros((channels, *geometry.spaced_shape), dtype=np.float32)
     spaced[
         :,
@@ -233,6 +237,24 @@ def test_oblique_metal_argmax_matches_cpu_invert_logits(mx: MlxRuntime) -> None:
         crop_start[1] : crop_start[1] + crop_shape[1],
         crop_start[2] : crop_start[2] + crop_shape[2],
     ] = logits
+    cpu_oriented, _ = spatial_resample(
+        spaced,
+        geometry.spaced_affine,
+        geometry.oriented_affine,
+        geometry.oriented_shape,
+        mode="bilinear",
+        backend="numpy",
+    )
+    cpu_orig, _ = orient(
+        cpu_oriented,
+        geometry.oriented_affine,
+        axis_codes(geometry.original_affine),
+    )
+    mapping = np.asarray(spec.class_labels, dtype=np.int16)
+    expected = np.ascontiguousarray(
+        mapping[np.argmax(cpu_orig, axis=0).astype(np.int16, copy=False)]
+    )
+
     plan = resample_plan(
         geometry.spaced_affine,
         geometry.oriented_affine,
@@ -246,7 +268,6 @@ def test_oblique_metal_argmax_matches_cpu_invert_logits(mx: MlxRuntime) -> None:
         geometry.oriented_affine,
         axis_codes(geometry.original_affine),
     )
-    mapping = np.asarray(spec.class_labels, dtype=np.int16)
     actual = np.ascontiguousarray(mapping[original_idx[0].astype(np.int16, copy=False)])
 
     np.testing.assert_array_equal(actual, expected)

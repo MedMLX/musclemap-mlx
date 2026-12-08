@@ -10,11 +10,10 @@ import numpy.typing as npt
 import pytest
 from medmlx_core.outputs import validate_outputs
 from medmlx_core.typing import MlxRuntime
-from medmlx_core.volumes import read_volume
+from medmlx_core.volumes import read_monai_volume, read_volume
 
 from musclemap_mlx import medmlx
 from musclemap_mlx.config import CONVERTED_NAME, default_spec
-from musclemap_mlx.geometry import read_nifti
 from musclemap_mlx.pipeline import infer_volume
 from musclemap_mlx.weights import load_network
 
@@ -42,7 +41,7 @@ def test_small_pipeline_labels_match_monai(
     mx: MlxRuntime, weights_dir: Path, reference_dir: Path
 ) -> None:
     network = load_network(weights_dir / CONVERTED_NAME, default_spec())
-    volume = read_nifti(reference_dir / "small_input.nii.gz")
+    volume = read_monai_volume(reference_dir / "small_input.nii.gz")
     labels, chunk_size, chunked = infer_volume(
         volume.data, volume.affine, default_spec(), network, chunk_size=None, overlap_percent=90
     )
@@ -87,7 +86,7 @@ def test_large_whole_pipeline_matches_monai(
     mx: MlxRuntime, weights_dir: Path, reference_dir: Path
 ) -> None:
     network = load_network(weights_dir / CONVERTED_NAME, default_spec())
-    volume = read_nifti(reference_dir / "large_oblique_input.nii.gz")
+    volume = read_monai_volume(reference_dir / "large_oblique_input.nii.gz")
     labels, chunk_size, chunked = infer_volume(
         volume.data,
         volume.affine,
@@ -106,7 +105,7 @@ def test_large_default_chunking_matches_monai(
     mx: MlxRuntime, weights_dir: Path, reference_dir: Path
 ) -> None:
     network = load_network(weights_dir / CONVERTED_NAME, default_spec())
-    volume = read_nifti(reference_dir / "large_oblique_input.nii.gz")
+    volume = read_monai_volume(reference_dir / "large_oblique_input.nii.gz")
     labels, chunk_size, chunked = infer_volume(
         volume.data,
         volume.affine,
@@ -125,7 +124,7 @@ def test_large_chunk_size_two_matches_monai(
     mx: MlxRuntime, weights_dir: Path, reference_dir: Path
 ) -> None:
     network = load_network(weights_dir / CONVERTED_NAME, default_spec())
-    volume = read_nifti(reference_dir / "large_oblique_input.nii.gz")
+    volume = read_monai_volume(reference_dir / "large_oblique_input.nii.gz")
     labels, chunk_size, chunked = infer_volume(
         volume.data,
         volume.affine,
@@ -167,7 +166,7 @@ def test_chunked_pipeline_labels_match_monai(
     mx: MlxRuntime, weights_dir: Path, reference_dir: Path
 ) -> None:
     network = load_network(weights_dir / CONVERTED_NAME, default_spec())
-    volume = read_nifti(reference_dir / "small_input.nii.gz")
+    volume = read_monai_volume(reference_dir / "small_input.nii.gz")
     labels, chunk_size, chunked = infer_volume(
         volume.data, volume.affine, default_spec(), network, chunk_size=2, overlap_percent=90
     )
@@ -181,7 +180,7 @@ def test_window_pipeline_labels_match_monai(
     mx: MlxRuntime, weights_dir: Path, reference_dir: Path
 ) -> None:
     network = load_network(weights_dir / CONVERTED_NAME, default_spec())
-    volume = read_nifti(reference_dir / "window_input.nii.gz")
+    volume = read_monai_volume(reference_dir / "window_input.nii.gz")
     labels, chunk_size, chunked = infer_volume(
         volume.data, volume.affine, default_spec(), network, chunk_size=None, overlap_percent=90
     )

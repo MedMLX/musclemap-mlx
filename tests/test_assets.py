@@ -29,19 +29,18 @@ def test_incomplete_asset_is_rejected(tmp_path: Path) -> None:
         assets.verify_assets(tmp_path)
 
 
-def test_tiny_verified_assets_keep_configuration(
+def test_tiny_verified_assets_return_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _records(
         tmp_path,
         {
             "task.pth": b"abc",
-            assets.CONFIG_NAME: b'{"labels": {"0": "background", "7": "muscle"}}',
+            "contrast_agnostic_wholebody_model.json": b"{}",
             "LICENSE": b"mit",
         },
         monkeypatch,
     )
-    result = assets.inspect_assets(tmp_path)
-    assert result["status"] == "assets-complete"
-    assert result["checkpoint_deserialized"] is False
-    assert result["configuration"] == {"labels": {"0": "background", "7": "muscle"}}
+    paths = assets.verify_assets(tmp_path)
+    assert set(paths) == {"task.pth", "contrast_agnostic_wholebody_model.json", "LICENSE"}
+    assert paths["task.pth"] == (tmp_path / "task.pth").absolute().as_posix()
