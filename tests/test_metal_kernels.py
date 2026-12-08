@@ -174,3 +174,80 @@ def test_fast_fp16_pipeline_runs_single_multi_window_and_oblique(mx: MlxRuntime)
     assert obl16.dtype == np.int16
     assert set(np.unique(obl16).tolist()) <= valid_labels
     assert int(np.count_nonzero(obl32 == obl16)) / obl16.size > 0.99
+
+
+def test_oblique_metal_argmax_matches_cpu_invert_logits(mx: MlxRuntime) -> None:
+    """Fused Metal oblique inverse argmax must match CPU invert_logits + discretize."""
+    from medmlx_core.metal_resample import sample_volume
+    from medmlx_core.transforms import axis_codes, orient, resample_plan, spacing_grid
+
+    from musclemap_mlx.geometry import VolumeGeometry, discretize, invert_logits
+
+    _ = mx
+    spec = default_spec()
+    channels = len(spec.class_labels)
+    theta = math.radians(15.0)
+    cos_t, sin_t = math.cos(theta), math.sin(theta)
+    original_affine = np.array(
+        [
+            [0.0, cos_t * 0.9, -sin_t * 1.1, 12.0],
+            [-0.9, sin_t * 0.9, cos_t * 1.1, -8.0],
+            [2.0, 0.0, 0.0, 4.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    original_shape = (10, 20, 22)
+    dummy = np.zeros((1, *original_shape), dtype=np.float32)
+    oriented, oriented_affine = orient(dummy, original_affine, "RAS")
+    oriented_shape = (int(oriented.shape[1]), int(oriented.shape[2]), int(oriented.shape[3]))
+    spaced_affine, spaced_shape = spacing_grid(oriented_affine, oriented_shape, spec.pix_dim)
+
+    crop_start = (2, 1, 1)
+    crop_shape = (
+        max(1, spaced_shape[0] - 4),
+        max(1, spaced_shape[1] - 3),
+        max(1, spaced_shape[2] - 2),
+    )
+    geometry = VolumeGeometry(
+        original_shape=original_shape,
+        original_affine=original_affine,
+        oriented_shape=oriented_shape,
+        oriented_affine=oriented_affine,
+        spaced_shape=(int(spaced_shape[0]), int(spaced_shape[1]), int(spaced_shape[2])),
+        spaced_affine=spaced_affine,
+        crop_start=crop_start,
+        crop_shape=crop_shape,
+        padded_shape=crop_shape,
+    )
+
+    rng = np.random.default_rng(2026)
+    logits = rng.standard_normal((channels, *crop_shape)).astype(np.float32)
+
+    expected = discretize(invert_logits(logits, geometry), spec)
+
+    spaced = np.zeros((channels, *geometry.spaced_shape), dtype=np.float32)
+    spaced[
+        :,
+        crop_start[0] : crop_start[0] + crop_shape[0],
+        crop_start[1] : crop_start[1] + crop_shape[1],
+        crop_start[2] : crop_start[2] + crop_shape[2],
+    ] = logits
+    plan = resample_plan(
+        geometry.spaced_affine,
+        geometry.oriented_affine,
+        geometry.spaced_shape,
+        geometry.oriented_shape,
+    )
+    assert plan is not None
+    oriented_idx = sample_volume(spaced, plan, mode="bilinear", argmax=True)
+    original_idx, out_affine = orient(
+        oriented_idx,
+        geometry.oriented_affine,
+        axis_codes(geometry.original_affine),
+    )
+    mapping = np.asarray(spec.class_labels, dtype=np.int16)
+    actual = np.ascontiguousarray(mapping[original_idx[0].astype(np.int16, copy=False)])
+
+    np.testing.assert_array_equal(actual, expected)
+    np.testing.assert_allclose(out_affine, original_affine, rtol=0.0, atol=1e-12)

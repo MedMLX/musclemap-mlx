@@ -18,8 +18,6 @@ from musclemap_mlx.geometry import (
     PreparedVolume,
     ReadVolume,
     axis_aligned_inverse_2d,
-    discretize,
-    invert_logits,
     keep_largest_components,
     preprocess,
     read_chunk,
@@ -492,8 +490,42 @@ def _infer_prepared(
         labels = np.ascontiguousarray(original[0], dtype=np.int16)
     else:
         assert oblique_logits is not None
-        inverted = invert_logits(oblique_logits, geometry)
-        labels = discretize(inverted, spec)
+        from medmlx_core.metal_resample import sample_volume
+        from medmlx_core.transforms import channel_argmax, resample_plan
+
+        cropped = oblique_logits[
+            :,
+            : geometry.crop_shape[0],
+            : geometry.crop_shape[1],
+            : geometry.crop_shape[2],
+        ]
+        spaced = np.zeros((channels, *geometry.spaced_shape), dtype=np.float32)
+        start_h, start_w, start_d = geometry.crop_start
+        size_h, size_w, size_d = geometry.crop_shape
+        spaced[
+            :,
+            start_h : start_h + size_h,
+            start_w : start_w + size_w,
+            start_d : start_d + size_d,
+        ] = cropped
+        plan = resample_plan(
+            geometry.spaced_affine,
+            geometry.oriented_affine,
+            geometry.spaced_shape,
+            geometry.oriented_shape,
+        )
+        oriented_idx = (
+            channel_argmax(spaced)
+            if plan is None
+            else sample_volume(spaced, plan, mode="bilinear", argmax=True)
+        )
+        original_idx, _ = orient(
+            oriented_idx,
+            geometry.oriented_affine,
+            axis_codes(geometry.original_affine),
+        )
+        mapping = np.asarray(spec.class_labels, dtype=np.int16)
+        labels = np.ascontiguousarray(mapping[original_idx[0].astype(np.int16, copy=False)])
     expected = geometry.original_shape
     if tuple(labels.shape) != expected:
         raise RuntimeError(
