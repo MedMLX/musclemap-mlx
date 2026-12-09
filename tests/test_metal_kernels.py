@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import replace
+from typing import TYPE_CHECKING
 
 import numpy as np
 import numpy.typing as npt
@@ -13,6 +14,10 @@ from medmlx_core.typing import MlxRuntime
 from musclemap_mlx.config import ModelSpec, default_spec, expected_parameters
 from musclemap_mlx.network import MuscleMapUNet, Precision
 from musclemap_mlx.pipeline import infer_volume
+from musclemap_mlx.winograd import WinogradConv, uses_winograd
+
+if TYPE_CHECKING:
+    from mlx.core import array
 
 pytestmark = [pytest.mark.metal]
 
@@ -272,3 +277,43 @@ def test_oblique_metal_argmax_matches_cpu_invert_logits(mx: MlxRuntime) -> None:
 
     np.testing.assert_array_equal(actual, expected)
     np.testing.assert_allclose(out_affine, original_affine, rtol=0.0, atol=1e-12)
+
+
+@pytest.mark.parametrize("dtype_name", ["float32", "float16"])
+@pytest.mark.parametrize(
+    ("batch", "height", "width", "c_in", "c_out"),
+    [(2, 64, 64, 128, 128), (1, 70, 62, 160, 96)],
+)
+def test_winograd_equals_mlx_convolution_bit_for_bit(
+    mx: MlxRuntime,
+    dtype_name: str,
+    batch: int,
+    height: int,
+    width: int,
+    c_in: int,
+    c_out: int,
+) -> None:
+    """The prepared-filter Winograd path returns the values of ``mx.conv2d``.
+
+    Both shapes meet ``uses_winograd``, so MLX runs its own Winograd kernels on them;
+    the second has sides that are not multiples of the 6x6 output tile.
+    """
+    assert uses_winograd(batch, height, width, c_in, c_out)
+    dtype = {"float32": mx.float32, "float16": mx.float16}[dtype_name]
+    rng = np.random.default_rng(7)
+
+    def random(shape: tuple[int, ...], scale: float = 1.0) -> array:
+        return mx.array((rng.standard_normal(shape) * scale).astype(np.float32)).astype(dtype)
+
+    x = random((batch, height, width, c_in))
+    filters = random((c_out, 3, 3, c_in), 0.05)
+
+    winograd = WinogradConv(mx)
+    actual = winograd(x, winograd.prepare(filters))
+    expected = mx.conv2d(x, filters, stride=1, padding=1)
+    mx.eval(actual, expected)
+
+    # Widening float16 to float32 is exact, so equality here is equality of the bits.
+    np.testing.assert_array_equal(
+        np.asarray(actual, dtype=np.float32), np.asarray(expected, dtype=np.float32)
+    )

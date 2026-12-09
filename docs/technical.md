@@ -101,8 +101,9 @@ the 113 anatomical structures.
 
 The optimized runtime compiles the float32 network, exports contiguous
 channel-first logits, and blends independent slices as a 2D image batch. The
-next Metal prediction overlaps host blending. Inverse resampling writes directly
-to float32 output and processes up to eight independent channels concurrently;
+host commits one batch's slices while Metal runs the next. Inverse resampling
+writes directly to float32 output and processes up to eight independent channels
+concurrently;
 SciPy retains double-precision interpolation arithmetic. Window batch size,
 overlap, chunking, normalization and label order are preserved.
 
@@ -150,14 +151,51 @@ mask are unchanged. On 2026-11-18, one host run each on the M5 Max over a
 8.15 s before and 0.23 s after. The masks matched voxel for voxel there, after
 merging the labels into 15 IDs with many components each, and with negative IDs.
 
+MLX 0.32.5 runs a stride-1 3x3 convolution through Winograd F(6,3) when batch x
+height x width is at least 4,096 and both channel counts are multiples of 32
+with a sum of at least 256. On every call it transforms the filters and copies
+the input into a zero-padded buffer. The runtime's own kernels keep that
+arithmetic (the transform matrices, the order of the SIMD-group matrix products
+and the batched matrix product) for the convolutions MLX would select, with the
+filters transformed once at load and the padding applied as tiles are read. The
+normalized output of the top transposed convolution is no longer stored. One
+kernel computes its per-channel statistics, and the final convolution applies
+the normalization as it reads its input and again as it adds the residual.
+Network logits are bit-identical to the previous path in both precision modes
+(276,430,848 values from 37 windows).
+
+On 2026-12-09, with MLX 0.32.5 on the M5 Max and default settings, runs
+alternated in fresh processes with the code at `642f6c5`. Masks matched voxel
+for voxel in every case, and both compact examples above still matched the
+MONAI reference exactly.
+
+| Input | Precision | `642f6c5` | Current |
+| --- | --- | ---: | ---: |
+| 543x543x568 whole-body CT | `source-fp32` | 125 s | 106 s |
+| 543x543x568 whole-body CT | `fast-fp16` | 68 s | 59 s |
+| 512x512x99 abdominal CT | `source-fp32` | 32.1 s | 28.1 s |
+| 512x512x99 abdominal CT | `fast-fp16` | 18.3 s | 15.6 s |
+
+Six alternating process pairs over a 16-slice crop of the abdominal CT (1,296
+windows) gave a warm-time ratio of 0.84-0.86 in `source-fp32` and 0.83-0.86 in
+`fast-fp16` (97% intervals) against the same code with MLX's Winograd path and
+the stored normalization.
+
 ## Peak memory
 
 The README's peak MLX memory is `details.peak_memory_bytes` (`mx.get_peak_memory()`
 after `mx.reset_peak_memory()`) from a run with default settings (eight-slice
 chunks, 90% overlap) on the 543x543x568 autoPET-III whole-body CT resampled to
-1.5 mm, measured on 2026-12-06 with MLX 0.32.5 on an Apple M5 Max:
-6,405,225,124 bytes (6.4 GB) for `source-fp32` (`duration_seconds` 124.1 s) and
-3,865,771,536 bytes (3.9 GB) for `fast-fp16` (`duration_seconds` 73.0 s).
+1.5 mm, measured on 2026-12-09 with MLX 0.32.5 on an Apple M5 Max:
+4.0 GB for `source-fp32` and 2.4 GB for `fast-fp16`.
+
+The network's full-resolution output layer holds nearly all of a call's memory.
+The network compiles as two stages, split after the top transposed convolution,
+and the first is evaluated before the second is built. Each window batch also
+finishes before the next network call starts, while the previous batch is
+committed on the host. Built as one graph with overlapping batches, the same
+runs peaked at 6.4 GB and 3.7 GB. The masks are identical in both precision
+modes.
 
 ## Reproduce
 

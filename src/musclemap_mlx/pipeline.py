@@ -416,30 +416,31 @@ def _infer_prepared(
         if len(windows) == 1 and h_pad == SLICE_ROI and w_pad == SLICE_ROI:
             ones_counts = mx.ones((SLICE_ROI, SLICE_ROI), dtype=mx.float32)
             mx.eval(ones_counts)
-            pending_single: list[tuple[int, array]] | None = None
+            done_single: list[tuple[int, array]] = []
+            running: list[array] = []
             try:
                 for start in range(0, depth, SW_BATCH_SIZE):
                     end = min(start + SW_BATCH_SIZE, depth)
                     # Keep the network dtype until float32 interpolation.
                     preds = network.forward_nhwc_padded(dev_chunk[start:end])
-                    pending_out = [
+                    batch_out = [
                         (start + offset, slice_result_mx(preds[offset], ones_counts))
                         for offset in range(end - start)
                     ]
-                    mx.async_eval([item[1] for item in pending_out])
-                    if pending_single is not None:
-                        mx.eval([item[1] for item in pending_single])
-                        for slice_idx, out_mx in pending_single:
-                            commit_slice(slice_idx, out_mx)
-                    pending_single = pending_out
-                if pending_single is not None:
-                    mx.eval([item[1] for item in pending_single])
-                    for slice_idx, out_mx in pending_single:
+                    running = [item[1] for item in batch_out]
+                    mx.async_eval(running)
+                    # The previous batch is committed on the host while this one
+                    # runs. This one finishes before the next network call, so two
+                    # batches never hold their buffers at once.
+                    for slice_idx, out_mx in done_single:
                         commit_slice(slice_idx, out_mx)
-                    pending_single = None
+                    mx.eval(running)
+                    done_single = batch_out
+                for slice_idx, out_mx in done_single:
+                    commit_slice(slice_idx, out_mx)
             finally:
-                if pending_single is not None:
-                    mx.eval([item[1] for item in pending_single])
+                if running:
+                    mx.eval(running)
         else:
             all_coords = np.array(
                 [[d, ys.start, xs.start] for d in range(depth) for ys, xs in windows],
@@ -449,7 +450,8 @@ def _infer_prepared(
             remaining = [total_windows] * depth
             active_acc: dict[int, array] = {}
             blend_gy = ((w_pad + 7) // 8) * 8
-            pending_multi: tuple[list[array], list[tuple[int, array]]] | None = None
+            done_multi: list[tuple[int, array]] = []
+            running = []
             try:
                 for batch_start in range(0, len(all_coords), SW_BATCH_SIZE):
                     batch_end = min(batch_start + SW_BATCH_SIZE, len(all_coords))
@@ -500,26 +502,20 @@ def _infer_prepared(
                                 (slice_idx, slice_result_mx(active_acc.pop(slice_idx), counts_mx))
                             )
                         run_start = run_end
-                    to_eval = [item[1] for item in batch_done] + list(active_acc.values())
-                    if to_eval:
-                        mx.async_eval(to_eval)
-                    if pending_multi is not None:
-                        prev_eval, prev_done = pending_multi
-                        if prev_eval:
-                            mx.eval(prev_eval)
-                        for slice_idx, out_mx in prev_done:
-                            commit_slice(slice_idx, out_mx)
-                    pending_multi = (to_eval, batch_done)
-                if pending_multi is not None:
-                    prev_eval, prev_done = pending_multi
-                    if prev_eval:
-                        mx.eval(prev_eval)
-                    for slice_idx, out_mx in prev_done:
+                    running = [item[1] for item in batch_done] + list(active_acc.values())
+                    if running:
+                        mx.async_eval(running)
+                    # As above: commit the previous batch during this one, then wait.
+                    for slice_idx, out_mx in done_multi:
                         commit_slice(slice_idx, out_mx)
-                    pending_multi = None
+                    if running:
+                        mx.eval(running)
+                    done_multi = batch_done
+                for slice_idx, out_mx in done_multi:
+                    commit_slice(slice_idx, out_mx)
             finally:
-                if pending_multi is not None and pending_multi[0]:
-                    mx.eval(pending_multi[0])
+                if running:
+                    mx.eval(running)
 
     if oriented_labels is not None:
         original, _ = orient(

@@ -26,7 +26,7 @@ Segment 113 whole-body muscle and bone structures in MRI or CT with MuscleMap v1
 
 | Model | Weights download | Peak MLX memory | Measured on |
 | :--- | ---: | ---: | :--- |
-| `musclemap` | 105 MB | 6.4 GB | 543×543×568 whole-body CT, 1.5 mm |
+| `musclemap` | 105 MB | 4.0 GB | 543×543×568 whole-body CT, 1.5 mm |
 
 ## Install
 

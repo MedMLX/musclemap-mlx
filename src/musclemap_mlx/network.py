@@ -14,19 +14,54 @@ from musclemap_mlx.config import (
     ModelSpec,
     ParameterInventory,
 )
+from musclemap_mlx.winograd import WinogradConv, uses_winograd
 
 if TYPE_CHECKING:
     from mlx.core import array
 
 type Precision = Literal["source-fp32", "fast-fp16"]
 _TOP_PADDED_CHANNELS = 128
-def _instnorm_source(*, with_residual: bool) -> str:
+
+
+def _instnorm_source(*, with_residual: bool = False, statistics_only: bool = False) -> str:
+    """Bias, instance normalization and LeakyReLU of ``(N, H, W, C)`` in one kernel.
+
+    ``with_residual`` adds a residual after the activation. ``statistics_only`` stops
+    before the write pass and stores each channel's bias, shift, mean and reciprocal
+    standard deviation as float32 ``(N, C, 4)``; ``normalize`` in ``winograd.py``
+    turns a stored value and these four numbers into the value this kernel writes.
+    """
     res_decl = (
         "const device vec<T, 4>* res4 = (const device vec<T, 4>*)(res + (size_t)n * HW * C);"
         if with_residual
         else ""
     )
     res_add = "v += float4(res4[hw * C4 + c4]);" if with_residual else ""
+    if statistics_only:
+        write = """
+    if (valid && ty == 0) {
+        float4 inv_std = sh[0][tx];
+        device float4* stat = (device float4*)out + ((size_t)n * C + (size_t)c4 * 4);
+        stat[0] = float4(b4.x, shift.x, mean_rel.x, inv_std.x);
+        stat[1] = float4(b4.y, shift.y, mean_rel.y, inv_std.y);
+        stat[2] = float4(b4.z, shift.z, mean_rel.z, inv_std.z);
+        stat[3] = float4(b4.w, shift.w, mean_rel.w, inv_std.w);
+    }
+"""
+    else:
+        write = f"""
+    device vec<T, 4>* out4 = (device vec<T, 4>*)(out + (size_t)n * HW * C);
+    if (valid) {{
+        float4 inv_std = sh[0][tx];
+        for (uint hw = ty; hw < HW; hw += 32) {{
+            float4 v = ((float4(in4[hw * C4 + c4]) + b4) - shift) - mean_rel;
+            v *= inv_std;
+            v = select(v * {LEAKY_SLOPE}f, v, v >= 0.0f);
+            {res_add}
+            out4[hw * C4 + c4] = vec<T, 4>(v);
+        }}
+    }}
+"""
     return f"""
     uint c4 = thread_position_in_grid.x;
     uint n = thread_position_in_grid.z;
@@ -40,7 +75,6 @@ def _instnorm_source(*, with_residual: bool) -> str:
     const device vec<T, 4>* in4 = (const device vec<T, 4>*)(inp + (size_t)n * HW * C);
     const device vec<T, 4>* b4_ptr = (const device vec<T, 4>*)bias;
     {res_decl}
-    device vec<T, 4>* out4 = (device vec<T, 4>*)(out + (size_t)n * HW * C);
 
     float4 b4 = valid ? float4(b4_ptr[c4]) : float4(0.0f);
     float4 shift = valid ? (float4(in4[c4]) + b4) : float4(0.0f);
@@ -91,22 +125,12 @@ def _instnorm_source(*, with_residual: bool) -> str:
         sh[0][tx] = rsqrt(sh[0][tx] * inv_hw + {INSTANCE_NORM_EPS}f);
     }}
     threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (valid) {{
-        float4 inv_std = sh[0][tx];
-        for (uint hw = ty; hw < HW; hw += 32) {{
-            float4 v = ((float4(in4[hw * C4 + c4]) + b4) - shift) - mean_rel;
-            v *= inv_std;
-            v = select(v * {LEAKY_SLOPE}f, v, v >= 0.0f);
-            {res_add}
-            out4[hw * C4 + c4] = vec<T, 4>(v);
-        }}
-    }}
-"""
+{write}"""
 
 
-_INSTNORM_LEAKY_BIAS_SOURCE = _instnorm_source(with_residual=False)
+_INSTNORM_LEAKY_BIAS_SOURCE = _instnorm_source()
 _INSTNORM_LEAKY_BIAS_RES_SOURCE = _instnorm_source(with_residual=True)
+_INSTNORM_STATISTICS_SOURCE = _instnorm_source(statistics_only=True)
 
 _COL2IM_S2_SOURCE = """
     uint c4 = thread_position_in_grid.x;
@@ -213,10 +237,19 @@ class MuscleMapUNet:
         self._filters: dict[str, array] = {}
         self._biases: dict[str, array] = {}
         self._deconv_mm_weights: dict[str, array] = {}
+        self._winograd: WinogradConv | None = None
+        self._winograd_filters: dict[str, array] = {}
         self._instnorm_kernel: MetalKernel | None = None
         self._instnorm_res_kernel: MetalKernel | None = None
+        self._instnorm_statistics_kernel: MetalKernel | None = None
         self._col2im_kernel: MetalKernel | None = None
-        self._compiled_forward_nhwc_padded = self.mx.compile(self._forward_nhwc_padded)
+        # The full-resolution output layer holds most of a call's memory, so the
+        # network compiles as two stages and the first is evaluated before the
+        # second is built. The operations and their order are those of one graph.
+        self._stages = (
+            self.mx.compile(self._top_deconv),
+            self.mx.compile(self._top_output),
+        )
         self._prepared = False
 
     def _prepare(self) -> None:
@@ -260,6 +293,15 @@ class MuscleMapUNet:
         self._filters = filters
         self._biases = biases
         self._deconv_mm_weights = deconv_mm_weights
+        self._winograd = WinogradConv(self.mx)
+        self._winograd_filters = {
+            name: self._winograd.prepare(weight)
+            for name, weight in filters.items()
+            if self._is_stride_one_3x3(name)
+            and int(weight.shape[0]) % 32 == 0
+            and int(weight.shape[3]) % 32 == 0
+            and int(weight.shape[0]) + int(weight.shape[3]) >= 256
+        }
         self._instnorm_kernel = self.mx.fast.metal_kernel(
             name="nhwc_instnorm_leaky_bias_vec4",
             input_names=["inp", "bias"],
@@ -272,6 +314,12 @@ class MuscleMapUNet:
             output_names=["out"],
             source=_INSTNORM_LEAKY_BIAS_RES_SOURCE,
         )
+        self._instnorm_statistics_kernel = self.mx.fast.metal_kernel(
+            name="nhwc_instnorm_statistics_vec4",
+            input_names=["inp", "bias"],
+            output_names=["out"],
+            source=_INSTNORM_STATISTICS_SOURCE,
+        )
         if self.precision == "fast-fp16":
             self._col2im_kernel = self.mx.fast.metal_kernel(
                 name="col2im_s2_vec4",
@@ -280,9 +328,38 @@ class MuscleMapUNet:
                 source=_COL2IM_S2_SOURCE,
             )
         self.mx.eval(
-            list(filters.values()) + list(biases.values()) + list(deconv_mm_weights.values())
+            list(filters.values())
+            + list(biases.values())
+            + list(deconv_mm_weights.values())
+            + list(self._winograd_filters.values())
         )
         self._prepared = True
+
+    def _is_stride_one_3x3(self, name: str) -> bool:
+        """Whether ``name`` is the filter of a 3x3 convolution applied with stride one.
+
+        A residual unit that changes resolution has a 3x3 ``residual`` convolution and
+        applies it and ``unit0`` with stride two; every other convolution has stride one.
+        """
+        if name in self.inventory.deconv_weights or self.w[name].shape[2:] != (3, 3):
+            return False
+        if name.endswith(".residual.weight"):
+            return False
+        unit, _, subunit = name.partition(".conv.unit")
+        if not subunit.startswith("0."):
+            return True
+        residual = self.w.get(f"{unit}.residual.weight")
+        return residual is None or int(residual.shape[2]) == 1
+
+    def _winograd_filter(self, x: array, name: str) -> array | None:
+        """Return the prepared filter when MLX would run this convolution through Winograd."""
+        prepared = self._winograd_filters.get(f"{name}.weight")
+        if prepared is None:
+            return None
+        batch, height, width, c_in = (int(size) for size in x.shape)
+        if not uses_winograd(batch, height, width, c_in, int(prepared.shape[2])):
+            return None
+        return prepared
 
     def _require_metal(self) -> None:
         if not self.mx.metal.is_available() or self.mx.default_device().type != self.mx.gpu:
@@ -292,6 +369,9 @@ class MuscleMapUNet:
             )
 
     def _conv_raw(self, x: array, name: str, *, stride: int = 1, padding: int = 1) -> array:
+        prepared = self._winograd_filter(x, name)
+        if prepared is not None and self._winograd is not None:
+            return self._winograd(x, prepared)
         return self.mx.conv2d(x, self._filters[f"{name}.weight"], stride=stride, padding=padding)
 
     def _deconv_raw(self, x: array, name: str) -> array:
@@ -365,6 +445,22 @@ class MuscleMapUNet:
         y = self._activate(self._norm(x + bias))
         return y + residual if residual is not None else y
 
+    def _norm_statistics(self, x: array, bias: array) -> array:
+        """Return the ``(N, C, 4)`` statistics the fused normalization of ``x`` would use."""
+        assert self._instnorm_statistics_kernel is not None
+        batch, _, _, channels = (int(size) for size in x.shape)
+        c4 = channels // 4
+        tg_x = 8 if channels <= 128 else 16
+        grid_x = ((c4 + tg_x - 1) // tg_x) * tg_x
+        return self._instnorm_statistics_kernel(
+            inputs=[x, bias],
+            template=[("T", x.dtype)],
+            grid=(grid_x, 32, batch),
+            threadgroup=(tg_x, 32, 1),
+            output_shapes=[(batch, channels, 4)],
+            output_dtypes=[self.mx.float32],
+        )[0]
+
     def _convolution(
         self,
         x: array,
@@ -422,18 +518,10 @@ class MuscleMapUNet:
             )
         return y
 
-    def _up_layer(
-        self, x: array, name: str, in_channels: int, out_channels: int, *, is_top: bool
-    ) -> array:
+    def _up_layer(self, x: array, name: str, out_channels: int) -> array:
         y = self._convolution(x, f"{name}.0", stride=2, transposed=True)
         return self._residual_unit(
-            y,
-            f"{name}.1",
-            out_channels,
-            out_channels,
-            stride=1,
-            subunits=1,
-            last_conv_only=is_top,
+            y, f"{name}.1", out_channels, out_channels, stride=1, subunits=1
         )
 
     def _block(
@@ -446,9 +534,20 @@ class MuscleMapUNet:
         out_channels: int,
         channels: tuple[int, ...],
         strides: tuple[int, ...],
-        *,
-        is_top: bool,
     ) -> array:
+        joined = self._joined(x, down_name, sub_name, in_channels, channels, strides)
+        return self._up_layer(joined, up_name, out_channels)
+
+    def _joined(
+        self,
+        x: array,
+        down_name: str,
+        sub_name: str,
+        in_channels: int,
+        channels: tuple[int, ...],
+        strides: tuple[int, ...],
+    ) -> array:
+        """Concatenate one level's down path with the output of the levels below it."""
         channel_values = list(channels)
         stride_values = list(strides)
         here = channel_values[0]
@@ -471,22 +570,17 @@ class MuscleMapUNet:
                 here,
                 tuple(channel_values[1:]),
                 tuple(stride_values[1:]),
-                is_top=False,
             )
-            up_channels = here * 2
         else:
-            next_channels = channel_values[1]
             sub = self._residual_unit(
                 down,
                 f"{sub_name}.submodule",
                 here,
-                next_channels,
+                channel_values[1],
                 stride=1,
                 subunits=self.spec.num_res_units,
             )
-            up_channels = here + next_channels
-        joined = self.mx.concatenate([down, sub], axis=-1)
-        return self._up_layer(joined, up_name, up_channels, out_channels, is_top=is_top)
+        return self.mx.concatenate([down, sub], axis=-1)
 
     def _validate_nhwc_input(self, x: array) -> None:
         self._require_metal()
@@ -510,7 +604,7 @@ class MuscleMapUNet:
         self._prepare()
         casted = x if x.dtype == self._compute_dtype else x.astype(self._compute_dtype)
         with self.mx.stream(self.mx.gpu):
-            return self._compiled_forward_nhwc_padded(casted)
+            return self._forward_nhwc_padded(casted)
 
     def forward_nhwc(self, x: array) -> array:
         """Return ``(N, H, W, 114)`` logits for a ``(N, H, W, 1)`` float32/float16 batch."""
@@ -540,21 +634,51 @@ class MuscleMapUNet:
         self._prepare()
         with self.mx.stream(self.mx.gpu):
             channels_last = self.mx.transpose(x, (0, 2, 3, 1)).astype(self._compute_dtype)
-            output = self._compiled_forward_nhwc_padded(channels_last)[
+            output = self._forward_nhwc_padded(channels_last)[
                 ..., : self.spec.out_channels
             ].astype(self.mx.float32)
             return self.mx.contiguous(self.mx.transpose(output, (0, 3, 1, 2)))
 
     def _forward_nhwc_padded(self, channels_last: array) -> array:
-        """Build the channel-last graph keeping the 128-channel top alignment."""
-        return self._block(
-            channels_last,
-            "model.0",
-            "model.2",
-            "model.1",
-            1,
-            _TOP_PADDED_CHANNELS,
-            self.spec.channels,
-            self.spec.strides,
-            is_top=True,
+        """Return channel-last logits keeping the 128-channel top alignment.
+
+        The second stage is returned unevaluated, so the caller can fuse its own
+        work with it.
+        """
+        deconv, output = self._stages
+        raw = deconv(channels_last)
+        self.mx.eval(raw)
+        return output(raw)
+
+    def _top_deconv(self, channels_last: array) -> array:
+        joined = self._joined(
+            channels_last, "model.0", "model.1", 1, self.spec.channels, self.spec.strides
+        )
+        return self._deconv_raw(joined, "model.2.0.conv")
+
+    def _top_output(self, raw: array) -> array:
+        """Normalize the top transposed convolution and apply the final residual unit.
+
+        When the final convolution runs through Winograd, the normalized tensor is
+        never stored: its per-channel statistics are computed in one kernel, and the
+        convolution's input transform and its residual sum normalize the values they
+        read. The values equal those of the stored form.
+        """
+        bias = self._biases["model.2.0.conv.bias"]
+        prepared = self._winograd_filter(raw, "model.2.1.conv.unit0.conv")
+        if prepared is None or self._winograd is None:
+            return self._residual_unit(
+                self._norm_activate(raw, bias),
+                "model.2.1",
+                _TOP_PADDED_CHANNELS,
+                _TOP_PADDED_CHANNELS,
+                stride=1,
+                subunits=1,
+                last_conv_only=True,
+            )
+        return self._winograd.normalized_residual(
+            raw,
+            self._norm_statistics(raw, bias),
+            prepared,
+            self._biases["model.2.1.conv.unit0.conv.bias"],
         )

@@ -54,7 +54,7 @@ MODEL = {
         "Segment 113 whole-body muscle and bone structures in MRI or CT with the "
         "contrast-agnostic MuscleMap v1.4 2D MONAI UNet."
     ),
-    "peak_memory_gb": 6.4,
+    "peak_memory_gb": 4.0,
     "setup_supported": True,
     "labels": {str(item["value"]): str(item["name"]) for item in _SPEC.label_details},
 }
