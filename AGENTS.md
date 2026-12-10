@@ -35,5 +35,6 @@ Native MLX port of MuscleMap v1.4 contrast-agnostic whole-body segmentation.
 - `make metal`: opt-in native parity. `make oracle`: opt-in CPU MONAI 1.3.2 geometry.
   `make fixtures`: synthetic MONAI refs via Python 3.11 oracle env.
 - `make convert`: deterministic safetensors + record. `make build`: sdist and wheel.
-- Final masks matched the pinned MuscleMap reference on one compact CT and one compact MRI
-  (see `docs/technical.md` for inputs and tolerances).
+- In `source-fp32`, final masks matched the pinned MuscleMap reference on one compact CT and
+  one compact MRI; the default `fast-fp16` differs in under 0.1% of foreground voxels (see
+  `docs/technical.md` for inputs and tolerances).

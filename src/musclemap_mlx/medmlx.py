@@ -37,7 +37,7 @@ from musclemap_mlx.config import (
 
 OUTPUT_NAME = "mask.nii.gz"
 DEFAULT_OVERLAP_PERCENT = 90
-DEFAULT_PRECISION: Literal["source-fp32", "fast-fp16"] = "source-fp32"
+DEFAULT_PRECISION: Literal["source-fp32", "fast-fp16"] = "fast-fp16"
 _PRECISIONS = ("source-fp32", "fast-fp16")
 _WEIGHTS_HINT = (
     "Run musclemap-mlx download or medmlx setup musclemap, "
@@ -54,7 +54,7 @@ MODEL = {
         "Segment 113 whole-body muscle and bone structures in MRI or CT with the "
         "contrast-agnostic MuscleMap v1.4 2D MONAI UNet."
     ),
-    "peak_memory_gb": 4.0,
+    "peak_memory_gb": 2.4,
     "setup_supported": True,
     "labels": {str(item["value"]): str(item["name"]) for item in _SPEC.label_details},
 }
@@ -93,9 +93,9 @@ def run(
             eight-slice default. A value at least the volume depth runs one pass.
         overlap_percent: Gaussian slice-window overlap in ``[0, 100)``; default 90,
             matching the publisher's inference configuration.
-        precision: ``"source-fp32"`` (default, exact FP32 upstream parity) or
-            ``"fast-fp16"`` (FP16 network inference with FP32 instance norm and
-            Gaussian blending).
+        precision: ``"fast-fp16"`` (default: FP16 network inference with FP32
+            instance-norm statistics and Gaussian blending) or ``"source-fp32"``
+            (FP32 throughout, exact upstream parity).
         overwrite: Replace an existing ``mask.nii.gz`` when true. Input aliases are
             always refused.
 

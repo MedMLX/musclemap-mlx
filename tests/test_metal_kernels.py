@@ -181,6 +181,36 @@ def test_fast_fp16_pipeline_runs_single_multi_window_and_oblique(mx: MlxRuntime)
     assert int(np.count_nonzero(obl32 == obl16)) / obl16.size > 0.99
 
 
+def test_classify_bands_match_one_convolution_of_the_slice(mx: MlxRuntime) -> None:
+    """A slice wider than one band's tile budget classifies without seams."""
+    network = _make_seeded_network(mx, precision="fast-fp16", seed=5)
+    rng = np.random.default_rng(5)
+    # 200 Winograd tiles per row give bands of 120 rows: two bands and a halo row.
+    height, width, channels = 132, 1200, 128
+    window_weights = rng.uniform(0.5, 4.0, (height, width)).astype(np.float32)
+    features = rng.standard_normal((height, width, channels)).astype(np.float32)
+    blend = features * window_weights[:, :, None]
+    logits_mx = network.classify(mx.array(blend), mx.array(window_weights))
+
+    pad = channels - network.spec.out_channels
+    kernel = mx.pad(
+        mx.transpose(network.w["model.2.1.conv.unit0.conv.weight"], (0, 2, 3, 1)),
+        [(0, pad), (0, 0), (0, 0), (0, pad)],
+    )
+    bias = mx.pad(network.w["model.2.1.conv.unit0.conv.bias"], [(0, pad)])
+    normalized = mx.array(blend / window_weights[:, :, None])
+    expected_mx = (mx.conv2d(normalized[None], kernel, padding=1)[0] + bias) + normalized
+    mx.eval(logits_mx, expected_mx)
+
+    # The kernel divides by the window weights itself, so the last bit may differ.
+    np.testing.assert_allclose(
+        np.asarray(logits_mx, dtype=np.float32),
+        np.asarray(expected_mx, dtype=np.float32),
+        atol=1e-4,
+        rtol=1e-4,
+    )
+
+
 def test_oblique_metal_argmax_matches_cpu_invert_logits(mx: MlxRuntime) -> None:
     """Fused Metal oblique inverse argmax must match CPU spatial_resample + argmax."""
     from medmlx_core.metal_resample import sample_volume

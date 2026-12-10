@@ -26,7 +26,7 @@ Segment 113 whole-body muscle and bone structures in MRI or CT with MuscleMap v1
 
 | Model | Weights download | Peak MLX memory | Measured on |
 | :--- | ---: | ---: | :--- |
-| `musclemap` | 105 MB | 4.0 GB | 543×543×568 whole-body CT, 1.5 mm |
+| `musclemap` | 105 MB | 2.4 GB | 543×543×567 whole-body CT, 1.5 mm |
 
 ## Install
 
@@ -64,13 +64,13 @@ curl -L https://raw.githubusercontent.com/wasserth/TotalSegmentator/d89e47f73d24
 | `weights_path` | Optional folder containing `model.safetensors` |
 | `chunk_size` | Axial slices per independent pass; default 8, a value at least the depth runs one pass |
 | `overlap_percent` | Gaussian slice-window overlap, 0–99; default 90, as upstream |
-| `precision` | `source-fp32` (default) or `fast-fp16` |
+| `precision` | `fast-fp16` (default) or `source-fp32` |
 | `overwrite` | `False` by default; an existing mask is replaced only when `True` |
 
 | `precision` | Arithmetic |
 | :--- | :--- |
-| `source-fp32` (default) | Float32 network and normalization matching the upstream reference |
-| `fast-fp16` | Float16 network inference with float32 normalization and Gaussian blending |
+| `fast-fp16` (default) | Float16 network inference with float32 normalization and Gaussian blending |
+| `source-fp32` | Float32 network and normalization reproducing the upstream reference masks; peak 4.4 GB |
 
 - **Units:** millimeters or unspecified (read as millimeters, as upstream); meter and
   micron headers are converted to millimeters. 4D images are rejected.

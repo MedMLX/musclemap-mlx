@@ -60,6 +60,7 @@ def test_public_runner_writes_the_recorded_mask(
         output_dir=tmp_path,
         chunk_size=4,
         overlap_percent=90,
+        precision="source-fp32",
     )
     outputs = cast(dict[str, str], result["outputs"])
     _, artifacts = validate_outputs(result)

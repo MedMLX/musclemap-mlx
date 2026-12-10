@@ -40,10 +40,12 @@ chunk size.
 Network inference, sliding-window extraction, Gaussian blending and
 axis-aligned bilinear argmax run through MLX on Metal. Host execution handles
 NIfTI I/O, preprocessing, oblique inverse geometry and connected-component
-filtering. `source-fp32` (default) keeps float32 weights and activations;
-`fast-fp16` uses float16 network convolutions and `matmul`/`col2im` transposed
-convolutions with float32 statistics in the fused two-pass centered Metal
-instance normalization and float32 Gaussian accumulation. An unavailable Metal
+filtering. `source-fp32` keeps float32 weights and activations. `fast-fp16`
+(default) uses float16 network convolutions and `matmul`/`col2im` transposed
+convolutions, with float32 statistics in the fused Metal instance normalization
+and float32 Gaussian accumulation. On a slice wider than one window it blends
+the normalized output of the top transposed convolution and applies the final
+residual unit once per slice, in float32. An unavailable Metal
 device fails explicitly. Stored output is int16, with the original affine,
 distinct qform/sform matrices and codes, and unit metadata.
 Unknown spatial units are interpreted as mm while retaining the original unit
@@ -93,9 +95,12 @@ across these two independent reference executions.
 CT preprocessing differed by at most 4.77e-7 from the reference after float32
 normalization; MRI preprocessing matched exactly. Reference reader pixels were
 checked independently with pinned NiBabel. The complete public package runner
-also produced the exact reference masks. These measurements establish parity on
-two compact examples, without measuring manual-label accuracy or every one of
-the 113 anatomical structures.
+also produced the exact reference masks in `source-fp32`. In the default
+`fast-fp16`, measured on 2026-12-09 with MLX 0.32.5, its masks differed from the
+reference in 17 of 369,660 CT voxels and 10 of 212,940 MRI voxels, with lowest
+per-label Dice of 0.9976 and 0.9984. These measurements establish parity on two
+compact examples, without measuring manual-label accuracy or every one of the
+113 anatomical structures.
 
 ## Inference performance
 
@@ -169,10 +174,10 @@ alternated in fresh processes with the code at `642f6c5`. Masks matched voxel
 for voxel in every case, and both compact examples above still matched the
 MONAI reference exactly.
 
-| Input | Precision | `642f6c5` | Current |
+| Input | Precision | `642f6c5` | `a1708de` |
 | --- | --- | ---: | ---: |
-| 543x543x568 whole-body CT | `source-fp32` | 125 s | 106 s |
-| 543x543x568 whole-body CT | `fast-fp16` | 68 s | 59 s |
+| 16 middle slices of a 543x543x567 whole-body CT | `source-fp32` | 34.9 s | 30.5 s |
+| 16 middle slices of a 543x543x567 whole-body CT | `fast-fp16` | 22.3 s | 18.0 s |
 | 512x512x99 abdominal CT | `source-fp32` | 32.1 s | 28.1 s |
 | 512x512x99 abdominal CT | `fast-fp16` | 18.3 s | 15.6 s |
 
@@ -181,21 +186,52 @@ windows) gave a warm-time ratio of 0.84-0.86 in `source-fp32` and 0.83-0.86 in
 `fast-fp16` (97% intervals) against the same code with MLX's Winograd path and
 the stored normalization.
 
+`fast-fp16` then changed in four places, and `source-fp32` kept its arithmetic
+and its masks. The final residual unit is linear in its input, so the windows of
+a slice blend the normalized output of the top transposed convolution and the
+unit runs once per slice, in float32 and in bands of rows. The two 64-channel
+3x3 convolutions run through Winograd with a fifth of the multiplications.
+Instance normalization reads each tensor once for its statistics, taking the sum
+and the sum of squares about the mean of 32 values spread over the image. On the
+M5 neural accelerators, where `mx.matmul` multiplies float16 about 2.5 times
+faster than `mx.conv2d`, each resolution-changing unit gathers its 3x3 stride-2
+patches once and multiplies them by both of its filters.
+
+With the same setup, five alternating fresh-process pairs against `a1708de` gave
+these medians in `fast-fp16`:
+
+| Input | Windows | `a1708de` | Current |
+| --- | ---: | ---: | ---: |
+| 16 middle slices of a 543x543x567 whole-body CT | 9,216 | 20.0 s | 12.2 s |
+| 512x512x99 abdominal CT | 8,019 | 16.0 s | 9.9 s |
+
+Peak MLX memory fell from 2.7 to 2.4 GB on the crop and from 2.4 to 2.2 GB on
+the abdominal CT. Against the `source-fp32` mask, the `fast-fp16` mask differed
+in 0.04% of foreground voxels on the abdominal CT (365 of 948,812; 611 at
+`a1708de`) and 0.10% on the crop (23 of 24,058), with lowest per-label Dice of
+0.9990 and 0.9986. Six alternating pairs over the 16-slice abdominal crop gave a
+warm-time ratio of 0.54-0.63 in `fast-fp16` and 0.98-1.03 in `source-fp32` (97%
+intervals).
+
 ## Peak memory
 
 The README's peak MLX memory is `details.peak_memory_bytes` (`mx.get_peak_memory()`
 after `mx.reset_peak_memory()`) from a run with default settings (eight-slice
-chunks, 90% overlap) on the 543x543x568 autoPET-III whole-body CT resampled to
-1.5 mm, measured on 2026-12-09 with MLX 0.32.5 on an Apple M5 Max:
-4.0 GB for `source-fp32` and 2.4 GB for `fast-fp16`.
+chunks, 90% overlap) on the 16 middle slices of the 543x543x567 autoPET-III
+whole-body CT resampled to 1.5 mm, measured on 2026-12-09 with MLX 0.32.5 on an
+Apple M5 Max: 2.4 GB for `fast-fp16` and 4.4 GB for `source-fp32`. Each
+eight-slice chunk runs on its own, so the crop's peak is the whole volume's: at
+75% overlap, the crop and the full 567 slices both peaked at 4.8 GB.
 
 The network's full-resolution output layer holds nearly all of a call's memory.
 The network compiles as two stages, split after the top transposed convolution,
 and the first is evaluated before the second is built. Each window batch also
 finishes before the next network call starts, while the previous batch is
-committed on the host. Built as one graph with overlapping batches, the same
-runs peaked at 6.4 GB and 3.7 GB. The masks are identical in both precision
-modes.
+committed on the host. Built as one graph with overlapping batches, the
+`source-fp32` run peaked at 7.0 GB with the same mask. `fast-fp16` runs that
+layer once per slice, after the slice's window batches are released. A run frees
+its weights when it returns, so consecutive runs in one process do not add to
+each other's peak.
 
 ## Reproduce
 

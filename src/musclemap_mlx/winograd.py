@@ -20,7 +20,7 @@ the normalized tensor is used twice but never stored.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from medmlx_core.typing import MlxRuntime
 
@@ -28,6 +28,10 @@ from musclemap_mlx.config import LEAKY_SLOPE
 
 if TYPE_CHECKING:
     from mlx.core import array
+
+# How a kernel reads its image: as stored, instance-normalized from per-channel
+# statistics, or as a sliding-window blend divided by the summed window weights.
+type _Read = Literal["stored", "normalized", "blended"]
 
 # Rows are the interpolation points 0, +-1, +-2, +-1/2 and infinity.
 _TABLES = """
@@ -84,6 +88,9 @@ inline T normalize(T x, float4 stat) {{
 _STATISTICS = """const float4 stat = ((const device float4*)statistics)[
             (size_t)tile.z * statistics_shape[1] + base + lane];"""
 
+# The summed window weights of pixel (y, x) of image ``tile.z``.
+_WEIGHT = "weights[((size_t)tile.z * H + y) * W + x]"
+
 # A SIMD group of 32 lanes holds one 8x8 simdgroup_matrix; each lane owns the two
 # neighbouring elements (sm, sn) and (sm, sn + 1).
 _LANE = """
@@ -123,14 +130,20 @@ _FILTER_SOURCE = (
 )
 
 
-def _input_source(*, normalized: bool) -> str:
+def _input_source(read: _Read) -> str:
     """(N, H, W, C) to (64, tiles, C), reading zero outside the image.
 
     A threadgroup of four SIMD groups owns one 8x8 input tile and each group loads a
     4x4 quadrant. ``normalized`` reads the tensor before instance normalization and
-    normalizes each value on the way in.
+    normalizes each value on the way in; ``blended`` divides each value by the summed
+    window weights of its pixel.
     """
     stored = "image[((size_t)y * W + x) * C + base + lane]"
+    load = {
+        "stored": stored,
+        "normalized": f"normalize({stored}, stat)",
+        "blended": f"{stored} / {_WEIGHT}",
+    }[read]
     source = """
     const int H = inp_shape[1];
     const int W = inp_shape[2];
@@ -179,29 +192,27 @@ def _input_source(*, normalized: bool) -> str:
         }
     }
 """
-    return (
-        _LANE
-        + source.replace("STATISTICS", _STATISTICS if normalized else "").replace(
-            "LOAD", f"normalize({stored}, stat)" if normalized else stored
-        )
-    )
+    return _LANE + source.replace(
+        "STATISTICS", _STATISTICS if read == "normalized" else ""
+    ).replace("LOAD", load)
 
 
-def _output_source(*, normalized_residual: bool) -> str:
+def _output_source(residual: _Read | None) -> str:
     """(64, tiles, O) products to (N, H, W, O); each SIMD group writes a 3x3 quadrant.
 
-    ``normalized_residual`` adds a bias and then the instance-normalized value of
-    ``residual``, a tensor stored before its normalization.
+    A ``residual`` adds a bias and then the convolution's own input, read from the
+    ``residual`` tensor the way the input transform read it.
     """
     value = "shared[kh + h][kw + w][lane]"
-    statistics = ""
-    if normalized_residual:
-        statistics = _STATISTICS
+    statistics = _STATISTICS if residual == "normalized" else ""
+    if residual is not None:
+        added = {
+            "stored": "residual[offset]",
+            "normalized": "normalize(residual[offset], stat)",
+            "blended": f"residual[offset] / {_WEIGHT}",
+        }[residual]
         # Two sums, each rounded to T, like the elementwise (conv + bias) + residual.
-        value = (
-            f"static_cast<T>(static_cast<T>({value} + bias[base + lane])"
-            " + normalize(residual[offset], stat))"
-        )
+        value = f"static_cast<T>(static_cast<T>({value} + bias[base + lane]) + {added})"
     return (
         _LANE
         + f"""
@@ -282,28 +293,42 @@ class WinogradConv:
             name="winograd_input_transform",
             input_names=["inp"],
             output_names=["out"],
-            source=_input_source(normalized=False),
+            source=_input_source("stored"),
             header=_HEADER,
         )
         self._normalized_input_kernel = mx.fast.metal_kernel(
             name="winograd_input_transform_normalized",
             input_names=["inp", "statistics"],
             output_names=["out"],
-            source=_input_source(normalized=True),
+            source=_input_source("normalized"),
             header=_HEADER,
         )
         self._output_kernel = mx.fast.metal_kernel(
             name="winograd_output_transform",
             input_names=["products", "image_shape"],
             output_names=["out"],
-            source=_output_source(normalized_residual=False),
+            source=_output_source(None),
             header=_HEADER,
         )
         self._normalized_output_kernel = mx.fast.metal_kernel(
             name="winograd_output_transform_bias_normalized_residual",
             input_names=["products", "image_shape", "bias", "residual", "statistics"],
             output_names=["out"],
-            source=_output_source(normalized_residual=True),
+            source=_output_source("normalized"),
+            header=_HEADER,
+        )
+        self._blended_input_kernel = mx.fast.metal_kernel(
+            name="winograd_input_transform_blended",
+            input_names=["inp", "weights"],
+            output_names=["out"],
+            source=_input_source("blended"),
+            header=_HEADER,
+        )
+        self._blended_output_kernel = mx.fast.metal_kernel(
+            name="winograd_output_transform_bias_blended_residual",
+            input_names=["products", "image_shape", "bias", "residual", "weights"],
+            output_names=["out"],
+            source=_output_source("blended"),
             header=_HEADER,
         )
 
@@ -384,4 +409,38 @@ class WinogradConv:
             threadgroup=threadgroup,
             output_shapes=[(batch, height, width, channels)],
             output_dtypes=[raw.dtype],
+        )[0]
+
+    def blended_residual(
+        self, blend: array, weights: array, prepared: array, bias: array
+    ) -> array:
+        """Return ``(conv(y) + bias) + y`` for ``y = blend / weights``.
+
+        ``blend`` is ``(N, H, W, C)`` and ``weights`` the positive ``(N, H, W)`` float32
+        divisor of each pixel: a sliding-window sum and the summed window weights. ``y``
+        is computed where it is read and never stored. Input and output channel counts
+        must match.
+        """
+        batch, height, width, channels = (int(size) for size in blend.shape)
+        tiles_h = -(-height // 6)
+        tiles_w = -(-width // 6)
+        grid = (32 * tiles_w, 2 * tiles_h, 2 * batch)
+        threadgroup = (32, 2, 2)
+        encoded = self._blended_input_kernel(
+            inputs=[blend, weights],
+            template=[("T", blend.dtype)],
+            grid=grid,
+            threadgroup=threadgroup,
+            output_shapes=[(64, batch * tiles_h * tiles_w, channels)],
+            output_dtypes=[blend.dtype],
+        )[0]
+        products = self._mx.matmul(encoded, prepared)
+        image_shape = self._mx.array([height, width], dtype=self._mx.int32)
+        return self._blended_output_kernel(
+            inputs=[products, image_shape, bias, blend, weights],
+            template=[("T", blend.dtype)],
+            grid=grid,
+            threadgroup=threadgroup,
+            output_shapes=[(batch, height, width, channels)],
+            output_dtypes=[blend.dtype],
         )[0]

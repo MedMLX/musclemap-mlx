@@ -12,7 +12,7 @@ from medmlx_core.transforms import axis_codes, orient
 from medmlx_core.typing import MetalKernel, MlxRuntime
 from medmlx_core.volumes import Volume
 
-from musclemap_mlx.config import ModelSpec
+from musclemap_mlx.config import LEAKY_SLOPE, ModelSpec
 from musclemap_mlx.geometry import (
     Float32Array,
     Float64Array,
@@ -49,19 +49,46 @@ _EXTRACT_BATCH_SOURCE = f"""
         vol[((size_t)(uint)d * H + sy) * W + sx];
 """
 
-_BLEND_INIT_SOURCE = f"""
+
+def _blend_source(*, accumulate: bool, features: bool) -> str:
+    """Add a batch of Gaussian-weighted ``(B, 256, 256, C)`` windows to one slice.
+
+    ``accumulate`` starts from the slice's running sum ``acc`` instead of zero.
+    ``features`` reads the top transposed convolution with its per-channel statistics
+    and adds the instance-normalized, activated value in float32 (the arithmetic of the
+    fused normalization kernel in ``network.py``) instead of a stored logit.
+    """
+    shape = "acc_shape" if accumulate else "counts_shape"
+    channels = "acc_shape[2]" if accumulate else "patches_shape[3]"
+    initial = "acc4[((size_t)y * W + x) * C4 + c4]" if accumulate else "float4(0.0f)"
+    acc_pointer = "const device float4* acc4 = (const device float4*)acc;" if accumulate else ""
+    value = "float4(p4[idx])"
+    if features:
+        value = f"""select(v * {LEAKY_SLOPE}f, v, v >= 0.0f)"""
+    normalize = (
+        """const device float4* stat =
+                (const device float4*)statistics + ((size_t)b * C_pad + (size_t)c4 * 4);
+            float4 v = ((float4(p4[idx]) + float4(stat[0].x, stat[1].x, stat[2].x, stat[3].x))
+                - float4(stat[0].y, stat[1].y, stat[2].y, stat[3].y))
+                - float4(stat[0].z, stat[1].z, stat[2].z, stat[3].z);
+            v *= float4(stat[0].w, stat[1].w, stat[2].w, stat[3].w);"""
+        if features
+        else ""
+    )
+    return f"""
     uint c4 = thread_position_in_grid.x;
     uint x = thread_position_in_grid.y;
     uint y = thread_position_in_grid.z;
-    uint H = counts_shape[0];
-    uint W = counts_shape[1];
-    uint C_pad = patches_shape[3];
+    uint H = {shape}[0];
+    uint W = {shape}[1];
+    uint C_pad = {channels};
     uint C4 = C_pad >> 2;
     if (c4 >= C4 || x >= W || y >= H) return;
     uint B = patches_shape[0];
+    {acc_pointer}
     const device vec<T, 4>* p4 = (const device vec<T, 4>*)patches;
     device float4* out4 = (device float4*)out;
-    float4 sum = float4(0.0f);
+    float4 sum = {initial};
     for (uint b = 0; b < B; ++b) {{
         int dy = (int)y - coords[b * 2];
         int dx = (int)x - coords[b * 2 + 1];
@@ -69,38 +96,13 @@ _BLEND_INIT_SOURCE = f"""
             float w = weights[(uint)dy * {SLICE_ROI}u + (uint)dx];
             size_t idx =
                 ((size_t)(b * {SLICE_ROI}u + (uint)dy) * {SLICE_ROI}u + (uint)dx) * C4 + c4;
-            sum += float4(p4[idx]) * w;
+            {normalize}
+            sum += {value} * w;
         }}
     }}
     out4[((size_t)y * W + x) * C4 + c4] = sum;
 """
 
-_BLEND_ADD_SOURCE = f"""
-    uint c4 = thread_position_in_grid.x;
-    uint x = thread_position_in_grid.y;
-    uint y = thread_position_in_grid.z;
-    uint H = acc_shape[0];
-    uint W = acc_shape[1];
-    uint C_pad = acc_shape[2];
-    uint C4 = C_pad >> 2;
-    if (c4 >= C4 || x >= W || y >= H) return;
-    uint B = patches_shape[0];
-    const device float4* acc4 = (const device float4*)acc;
-    const device vec<T, 4>* p4 = (const device vec<T, 4>*)patches;
-    device float4* out4 = (device float4*)out;
-    float4 sum = acc4[((size_t)y * W + x) * C4 + c4];
-    for (uint b = 0; b < B; ++b) {{
-        int dy = (int)y - coords[b * 2];
-        int dx = (int)x - coords[b * 2 + 1];
-        if ((uint)dy < {SLICE_ROI}u && (uint)dx < {SLICE_ROI}u) {{
-            float w = weights[(uint)dy * {SLICE_ROI}u + (uint)dx];
-            size_t idx =
-                ((size_t)(b * {SLICE_ROI}u + (uint)dy) * {SLICE_ROI}u + (uint)dx) * C4 + c4;
-            sum += float4(p4[idx]) * w;
-        }}
-    }}
-    out4[((size_t)y * W + x) * C4 + c4] = sum;
-"""
 
 _BILINEAR_ARGMAX_SOURCE = """
     uint oy = thread_position_in_grid.x;
@@ -175,6 +177,8 @@ class _MetalKernels:
     extract: MetalKernel
     blend_init: MetalKernel
     blend_add: MetalKernel
+    blend_features_init: MetalKernel
+    blend_features_add: MetalKernel
     bilinear_argmax: MetalKernel
 
 
@@ -197,13 +201,25 @@ def _kernels(mx: MlxRuntime) -> _MetalKernels:
             name="nhwc_blend_init_vec4",
             input_names=["patches", "weights", "coords", "counts"],
             output_names=["out"],
-            source=_BLEND_INIT_SOURCE,
+            source=_blend_source(accumulate=False, features=False),
         ),
         blend_add=mx.fast.metal_kernel(
             name="nhwc_blend_add_vec4",
             input_names=["acc", "patches", "weights", "coords"],
             output_names=["out"],
-            source=_BLEND_ADD_SOURCE,
+            source=_blend_source(accumulate=True, features=False),
+        ),
+        blend_features_init=mx.fast.metal_kernel(
+            name="nhwc_blend_features_init_vec4",
+            input_names=["patches", "statistics", "weights", "coords", "counts"],
+            output_names=["out"],
+            source=_blend_source(accumulate=False, features=True),
+        ),
+        blend_features_add=mx.fast.metal_kernel(
+            name="nhwc_blend_features_add_vec4",
+            input_names=["acc", "patches", "statistics", "weights", "coords"],
+            output_names=["out"],
+            source=_blend_source(accumulate=True, features=True),
         ),
         bilinear_argmax=mx.fast.metal_kernel(
             name="nhwc_bilinear_argmax_vec4",
@@ -446,71 +462,98 @@ def _infer_prepared(
                 [[d, ys.start, xs.start] for d in range(depth) for ys, xs in windows],
                 dtype=np.int32,
             )
-            total_windows = len(windows)
-            remaining = [total_windows] * depth
+            remaining = [len(windows)] * depth
+            unit_counts = mx.ones((h_pad, w_pad), dtype=mx.float32)
             active_acc: dict[int, array] = {}
             blend_gy = ((w_pad + 7) // 8) * 8
+
+            def blend_batch(batch_start: int) -> list[tuple[int, array]]:
+                """Blend one window batch into its slices and return the slices it completes.
+
+                The network output and each accumulator a blend replaces are referenced
+                only from here, so they are released once the blends are evaluated,
+                before the next network call.
+                """
+                batch_np = all_coords[batch_start : batch_start + SW_BATCH_SIZE]
+                batch_len = int(batch_np.shape[0])
+                coords_3d = mx.array(batch_np, dtype=mx.int32)
+                patches = kernels.extract(
+                    inputs=[dev_chunk, coords_3d],
+                    grid=(SLICE_ROI, SLICE_ROI, batch_len),
+                    threadgroup=(16, 16, 1),
+                    output_shapes=[(batch_len, SLICE_ROI, SLICE_ROI, 1)],
+                    output_dtypes=[mx.float32],
+                )[0]
+                statistics: array | None = None
+                if network.blends_features:
+                    preds, statistics = network.forward_top_features(patches)
+                else:
+                    preds = network.forward_nhwc_padded(patches)
+                c_pad = int(preds.shape[3])
+                c4 = c_pad // 4
+                completed: list[tuple[int, array]] = []
+                run_start = 0
+                while run_start < batch_len:
+                    slice_idx = int(batch_np[run_start, 0])
+                    run_end = run_start + 1
+                    while run_end < batch_len and int(batch_np[run_end, 0]) == slice_idx:
+                        run_end += 1
+                    sub_coords = mx.array(batch_np[run_start:run_end, 1:3], dtype=mx.int32)
+                    window_inputs = [preds[run_start:run_end], weights_mx, sub_coords]
+                    if statistics is None:
+                        blend_init, blend_add = kernels.blend_init, kernels.blend_add
+                    else:
+                        blend_init = kernels.blend_features_init
+                        blend_add = kernels.blend_features_add
+                        window_inputs.insert(1, statistics[run_start:run_end])
+                    previous = active_acc.pop(slice_idx, None)
+                    if previous is None:
+                        blend, blend_inputs = blend_init, [*window_inputs, counts_mx]
+                    else:
+                        blend, blend_inputs = blend_add, [previous, *window_inputs]
+                    acc = blend(
+                        inputs=blend_inputs,
+                        template=[("T", preds.dtype)],
+                        grid=(c4, blend_gy, h_pad),
+                        threadgroup=(min(c4, 32), 8, 1),
+                        output_shapes=[(h_pad, w_pad, c_pad)],
+                        output_dtypes=[mx.float32],
+                    )[0]
+                    remaining[slice_idx] -= run_end - run_start
+                    if remaining[slice_idx] == 0:
+                        completed.append((slice_idx, acc))
+                    else:
+                        active_acc[slice_idx] = acc
+                    run_start = run_end
+                return completed
+
+            def finish_slice(acc: array) -> array:
+                if network.blends_features:
+                    # The blend holds weighted features, so the final residual unit
+                    # runs here, once for the slice.
+                    return slice_result_mx(network.classify(acc, counts_mx), unit_counts)
+                return slice_result_mx(acc, counts_mx)
+
             done_multi: list[tuple[int, array]] = []
             running = []
             try:
                 for batch_start in range(0, len(all_coords), SW_BATCH_SIZE):
-                    batch_end = min(batch_start + SW_BATCH_SIZE, len(all_coords))
-                    batch_np = all_coords[batch_start:batch_end]
-                    batch_len = int(batch_np.shape[0])
-                    coords_3d = mx.array(batch_np, dtype=mx.int32)
-                    patches = kernels.extract(
-                        inputs=[dev_chunk, coords_3d],
-                        grid=(SLICE_ROI, SLICE_ROI, batch_len),
-                        threadgroup=(16, 16, 1),
-                        output_shapes=[(batch_len, SLICE_ROI, SLICE_ROI, 1)],
-                        output_dtypes=[mx.float32],
-                    )[0]
-                    preds = network.forward_nhwc_padded(patches)
-                    c_pad = int(preds.shape[3])
-                    c4 = c_pad // 4
-                    tg_x = min(c4, 32)
-                    batch_done: list[tuple[int, array]] = []
-                    run_start = 0
-                    while run_start < batch_len:
-                        slice_idx = int(batch_np[run_start, 0])
-                        run_end = run_start + 1
-                        while run_end < batch_len and int(batch_np[run_end, 0]) == slice_idx:
-                            run_end += 1
-                        sub_preds = preds[run_start:run_end]
-                        sub_coords = mx.array(batch_np[run_start:run_end, 1:3], dtype=mx.int32)
-                        if slice_idx not in active_acc:
-                            active_acc[slice_idx] = kernels.blend_init(
-                                inputs=[sub_preds, weights_mx, sub_coords, counts_mx],
-                                template=[("T", preds.dtype)],
-                                grid=(c4, blend_gy, h_pad),
-                                threadgroup=(tg_x, 8, 1),
-                                output_shapes=[(h_pad, w_pad, c_pad)],
-                                output_dtypes=[mx.float32],
-                            )[0]
-                        else:
-                            active_acc[slice_idx] = kernels.blend_add(
-                                inputs=[active_acc[slice_idx], sub_preds, weights_mx, sub_coords],
-                                template=[("T", preds.dtype)],
-                                grid=(c4, blend_gy, h_pad),
-                                threadgroup=(tg_x, 8, 1),
-                                output_shapes=[(h_pad, w_pad, c_pad)],
-                                output_dtypes=[mx.float32],
-                            )[0]
-                        remaining[slice_idx] -= run_end - run_start
-                        if remaining[slice_idx] == 0:
-                            batch_done.append(
-                                (slice_idx, slice_result_mx(active_acc.pop(slice_idx), counts_mx))
-                            )
-                        run_start = run_end
-                    running = [item[1] for item in batch_done] + list(active_acc.values())
-                    if running:
-                        mx.async_eval(running)
+                    completed = blend_batch(batch_start)
+                    running = [acc for _, acc in completed] + list(active_acc.values())
+                    mx.async_eval(running)
                     # As above: commit the previous batch during this one, then wait.
                     for slice_idx, out_mx in done_multi:
                         commit_slice(slice_idx, out_mx)
+                    mx.eval(running)
+                    # Completed slices finish in their own evaluation, after the
+                    # network output is released and before the next network call.
+                    done_multi = [
+                        (slice_idx, finish_slice(acc)) for slice_idx, acc in completed
+                    ]
+                    del completed
+                    running = [item[1] for item in done_multi]
                     if running:
                         mx.eval(running)
-                    done_multi = batch_done
                 for slice_idx, out_mx in done_multi:
                     commit_slice(slice_idx, out_mx)
             finally:
