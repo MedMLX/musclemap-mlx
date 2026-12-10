@@ -14,7 +14,7 @@ Segment 113 whole-body muscle and bone structures in MRI or CT with MuscleMap v1
 
 [Weights](https://huggingface.co/MedMLX/musclemap-mlx) · [Upstream](https://github.com/MuscleMap/MuscleMap) · [MedMLX](https://github.com/MedMLX/medmlx)
 
-<img src="https://raw.githubusercontent.com/MedMLX/musclemap-mlx/dev/docs/example.png" alt="Posterior 3D surface render of MuscleMap muscle and bone labels from neck to thigh, beside an axial CT slice through both hips with the hip and thigh muscles, pelvis and femora labeled" width="100%">
+<img src="https://raw.githubusercontent.com/MedMLX/musclemap-mlx/main/docs/example.png" alt="Posterior 3D surface render of MuscleMap muscle and bone labels from neck to thigh, beside an axial CT slice through both hips with the hip and thigh muscles, pelvis and femora labeled" width="100%">
 
 <sub>Whole-body CT from <a href="https://huggingface.co/datasets/YongchengYAO/autoPET-III-Lite">autoPET-III</a>, resampled to 1.5 mm and segmented with the default settings. Surfaces and contours are smoothed for display.</sub>
 
@@ -114,7 +114,7 @@ and prints the result as JSON.
 ### Limits
 
 Accuracy against manual segmentations was not measured. The
-[technical notes](https://github.com/MedMLX/musclemap-mlx/blob/dev/docs/technical.md)
+[technical notes](https://github.com/MedMLX/musclemap-mlx/blob/main/docs/technical.md)
 compare this port with the pinned MuscleMap v1.4 reference on CT and MRI.
 
 ## Use with MedMLX

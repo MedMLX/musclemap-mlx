@@ -4,7 +4,7 @@ Native MLX port of MuscleMap v1.4 contrast-agnostic whole-body segmentation.
 
 ## Rules
 
-- Work on `dev`; cut releases from `dev` tagged `vX.Y.Z`.
+- Work on `main`; cut releases from `main` tagged `vX.Y.Z`.
 - `README.md` follows the MedMLX runtime layout (match `segresnet-mlx`) and is the only user
   doc; put developer verification in `docs/development.md`. This file, `Makefile`,
   `docs/development.md`, `environment/` and `reference/` are dev-only.
