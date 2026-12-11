@@ -1,18 +1,18 @@
 <div align="center">
 
-# musclemap-mlx
+# MuscleMap
 
 Segment 113 whole-body muscle and bone structures in MRI or CT with MuscleMap v1.4 in native MLX.
 
-[![PyPI](https://img.shields.io/pypi/v/musclemap-mlx)](https://pypi.org/project/musclemap-mlx/)
-[![Python](https://img.shields.io/pypi/pyversions/musclemap-mlx)](https://pypi.org/project/musclemap-mlx/)
+[![PyPI](https://img.shields.io/pypi/v/musclemap-mlx?color=555555)](https://pypi.org/project/musclemap-mlx/)
+[![Python](https://img.shields.io/pypi/pyversions/musclemap-mlx?color=555555)](https://pypi.org/project/musclemap-mlx/)
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/musclemap-mlx.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
-[![License](https://img.shields.io/badge/License-MIT-blue)](https://github.com/MedMLX/musclemap-mlx/blob/v0.4.0/LICENSE)
+[![License](https://img.shields.io/badge/License-MIT-555555)](https://github.com/MedMLX/musclemap-mlx/blob/v0.4.0/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
-[![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX/musclemap-mlx)
+[![Hugging Face](https://img.shields.io/badge/Hugging_Face-weights-555555)](https://huggingface.co/MedMLX/musclemap-mlx)
 [![MedMLX](https://img.shields.io/badge/MedMLX-runtime-A51C30)](https://github.com/MedMLX/medmlx)
 
-[Weights](https://huggingface.co/MedMLX/musclemap-mlx) · [Upstream](https://github.com/MuscleMap/MuscleMap) · [MedMLX](https://github.com/MedMLX/medmlx)
+[Model guide](https://medmlx.org/models/musclemap-mlx/) · [Weights](https://huggingface.co/MedMLX/musclemap-mlx) · [Original model](https://github.com/MuscleMap/MuscleMap)
 
 <img src="https://raw.githubusercontent.com/MedMLX/musclemap-mlx/main/docs/example.png" alt="Posterior 3D surface render of MuscleMap muscle and bone labels from neck to thigh, beside an axial CT slice through both hips with the hip and thigh muscles, pelvis and femora labeled" width="100%">
 
