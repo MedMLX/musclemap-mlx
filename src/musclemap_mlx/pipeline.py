@@ -389,7 +389,9 @@ def _infer_prepared(
         else:
             x0_mx = x1_mx = wx_mx = y0_mx = y1_mx = wy_mx = class_mx = bounds_mx = None
             oriented_labels = None
-            oblique_logits = np.empty((channels, h_pad, w_pad, depth), dtype=np.float32)
+            # Write each completed slice into the inverse resampler's input grid.
+            # Keeping the padded crop as well would duplicate all 114 channels.
+            oblique_logits = np.zeros((channels, *geometry.spaced_shape), dtype=np.float32)
 
         def slice_result_mx(acc: array, slice_counts: array) -> array:
             if inv2d is not None:
@@ -427,7 +429,11 @@ def _infer_prepared(
                 )
             else:
                 assert oblique_logits is not None
-                oblique_logits[:, :, :, slice_idx] = np.asarray(out_mx, dtype=np.float32)
+                h, w, d = geometry.crop_start
+                height, width, _ = geometry.crop_shape
+                oblique_logits[:, h : h + height, w : w + width, d + slice_idx] = np.asarray(
+                    out_mx, dtype=np.float32
+                )[:, :height, :width]
 
         if len(windows) == 1 and h_pad == SLICE_ROI and w_pad == SLICE_ROI:
             ones_counts = mx.ones((SLICE_ROI, SLICE_ROI), dtype=mx.float32)
@@ -572,21 +578,6 @@ def _infer_prepared(
         from medmlx_core.metal_resample import sample_volume
         from medmlx_core.transforms import channel_argmax, resample_plan
 
-        cropped = oblique_logits[
-            :,
-            : geometry.crop_shape[0],
-            : geometry.crop_shape[1],
-            : geometry.crop_shape[2],
-        ]
-        spaced = np.zeros((channels, *geometry.spaced_shape), dtype=np.float32)
-        start_h, start_w, start_d = geometry.crop_start
-        size_h, size_w, size_d = geometry.crop_shape
-        spaced[
-            :,
-            start_h : start_h + size_h,
-            start_w : start_w + size_w,
-            start_d : start_d + size_d,
-        ] = cropped
         plan = resample_plan(
             geometry.spaced_affine,
             geometry.oriented_affine,
@@ -594,9 +585,9 @@ def _infer_prepared(
             geometry.oriented_shape,
         )
         oriented_idx = (
-            channel_argmax(spaced)
+            channel_argmax(oblique_logits)
             if plan is None
-            else sample_volume(spaced, plan, mode="bilinear", argmax=True)
+            else sample_volume(oblique_logits, plan, mode="bilinear", argmax=True)
         )
         original_idx, _ = orient(
             oriented_idx,
