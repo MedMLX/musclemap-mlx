@@ -50,6 +50,10 @@ MODEL = {
     "label": "MuscleMap v1.4 whole-body",
     "task": "segmentation",
     "run": "musclemap_mlx.medmlx:run",
+    "input_requirements": [
+        {"images": {"image_path": {"modality": "MRI"}}},
+        {"images": {"image_path": {"modality": "CT"}}},
+    ],
     "summary": (
         "Segment 113 whole-body muscle and bone structures in MRI or CT with the "
         "contrast-agnostic MuscleMap v1.4 2D MONAI UNet."
