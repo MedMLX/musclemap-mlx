@@ -57,6 +57,10 @@ MODEL = {
     "peak_memory_gb": 2.4,
     "setup_supported": True,
     "labels": {str(item["value"]): str(item["name"]) for item in _SPEC.label_details},
+    "example_arguments": {
+        "image_path": "mri.nii.gz",
+        "output_dir": "musclemap_out",
+    },
 }
 
 
