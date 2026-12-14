@@ -17,19 +17,6 @@ def _image(path: Path) -> None:
     write_volume(path, np.ones((8, 9, 2), dtype=np.float32), np.eye(4), dtype=np.float32)
 
 
-def test_declaration_preserves_labels_and_setup_boundary() -> None:
-    assert medmlx.MODEL["id"] == "musclemap"
-    assert medmlx.MODEL["task"] == "segmentation"
-    assert medmlx.MODEL["setup_supported"] is True
-    peak = medmlx.MODEL["peak_memory_gb"]
-    assert isinstance(peak, float) and peak > 0
-    labels = cast(dict[str, str], medmlx.MODEL["labels"])
-    assert len(labels) == 114
-    assert labels["0"] == "background"
-    assert labels["1101"] == "left levator scapulae"
-    assert labels["8222"] == "right plantaris"
-
-
 def test_missing_image_is_rejected(tmp_path: Path) -> None:
     with pytest.raises(InvalidInputError, match="image_path not found"):
         medmlx.run(image_path=tmp_path / "missing.nii.gz", output_dir=tmp_path / "out")

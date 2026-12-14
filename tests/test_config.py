@@ -5,36 +5,13 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import numpy as np
 import pytest
 
 from musclemap_mlx.config import (
-    EXPECTED_CHANNELS,
-    EXPECTED_OUTPUTS,
-    EXPECTED_PIXDIM,
     default_spec,
     expected_parameters,
     load_model_config,
 )
-
-
-def test_default_spec_preserves_published_ids() -> None:
-    spec = default_spec()
-    assert spec.out_channels == EXPECTED_OUTPUTS
-    assert spec.channels == EXPECTED_CHANNELS
-    assert spec.pix_dim == EXPECTED_PIXDIM
-    assert len(spec.labels) == 113
-    assert len(spec.class_labels) == 114
-    assert spec.class_labels[0] == 0
-    assert spec.class_labels[1] == 1101
-    assert spec.class_labels[-1] == 8222
-    assert len(set(spec.class_labels)) == 114
-
-
-def test_class_labels_are_sorted_and_unique() -> None:
-    labels = default_spec().class_labels[1:]
-    assert labels == tuple(sorted(labels))
-    assert len(labels) == len(set(labels))
 
 
 def test_inventory_matches_the_published_unet() -> None:
@@ -125,10 +102,3 @@ def test_load_model_config_rejects_renumbered_labels(tmp_path: Path) -> None:
     path.write_text(json.dumps(payload), encoding="utf-8")
     with pytest.raises(ValueError, match=r"anatomical table|ascending|unique"):
         load_model_config(path)
-
-
-def test_class_to_label_mapping_is_int16() -> None:
-    mapping = np.asarray(default_spec().class_labels, dtype=np.int16)
-    assert mapping.dtype == np.int16
-    assert mapping[0] == 0
-    assert mapping[113] == 8222

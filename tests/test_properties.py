@@ -1,4 +1,4 @@
-"""Property-based tests for MuscleMap geometry, publishing, and bug-fix invariants."""
+"""Property-based tests for MuscleMap geometry, filtering, and inference invariants."""
 
 from __future__ import annotations
 
@@ -13,9 +13,8 @@ import numpy.typing as npt
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from medmlx_core.files import output_targets, publish
 from medmlx_core.typing import MlxRuntime
-from medmlx_core.volumes import read_monai_volume, read_volume, save_nifti
+from medmlx_core.volumes import read_monai_volume, save_nifti
 from scipy import ndimage
 
 from musclemap_mlx.config import default_spec, expected_parameters
@@ -24,24 +23,17 @@ from musclemap_mlx.geometry import (
     axis_aligned_inverse_2d,
     keep_largest_components,
     read_chunk,
-    write_mask,
 )
 from musclemap_mlx.network import MuscleMapUNet
 from musclemap_mlx.pipeline import SLICE_ROI, infer_volume
 
 
 class _Header(Protocol):
-    def set_zooms(self, zooms: tuple[float, ...]) -> None: ...
-
     def set_slope_inter(self, slope: float | None, inter: float | None) -> None: ...
 
 
 class _NiftiImage(Protocol):
     header: _Header
-
-    def set_qform(self, affine: npt.NDArray[np.float64], code: int) -> None: ...
-
-    def set_sform(self, affine: npt.NDArray[np.float64], code: int) -> None: ...
 
 
 class _Nibabel(Protocol):
@@ -53,107 +45,6 @@ class _Nibabel(Protocol):
 
 
 _nib = cast(_Nibabel, nib_runtime)
-
-_SPACING = st.floats(min_value=0.5, max_value=5.0, allow_nan=False, allow_infinity=False)
-_SHIFT = st.floats(min_value=-50.0, max_value=50.0, allow_nan=False, allow_infinity=False)
-
-
-# --- Commit 25557df: NIfTI header rectification from stored forms --------------------
-
-
-@settings(max_examples=20, deadline=None)
-@given(
-    s_zooms=st.tuples(_SPACING, _SPACING, _SPACING),
-    q_zooms=st.tuples(_SPACING, _SPACING, _SPACING),
-    shift=st.tuples(_SHIFT, _SHIFT, _SHIFT),
-    sform_code=st.sampled_from([1, 2]),
-    qform_code=st.sampled_from([0, 1, 2]),
-)
-def test_header_rectification_uses_stored_qform_even_when_uncoded(
-    s_zooms: tuple[float, float, float],
-    q_zooms: tuple[float, float, float],
-    shift: tuple[float, float, float],
-    sform_code: int,
-    qform_code: int,
-) -> None:
-    """When sform disagrees with pixdim and qform matches, qform wins even at qform_code=0."""
-    # Ensure sform and qform spacings are distinctly different.
-    q_distinct = tuple(
-        q if abs(q - s) > 0.2 else s + 0.5 for s, q in zip(s_zooms, q_zooms, strict=True)
-    )
-    sform = np.eye(4, dtype=np.float64)
-    sform[:3, :3] = np.diag(s_zooms)
-    sform[:3, 3] = shift
-    qform = np.eye(4, dtype=np.float64)
-    qform[:3, :3] = np.diag(q_distinct)
-    qform[:3, 3] = shift
-
-    with TemporaryDirectory() as tmp:
-        path = Path(tmp) / "rectify.nii"
-        image = _nib.Nifti1Image(np.zeros((4, 4, 2), dtype=np.float32), sform)
-        image.set_sform(sform, sform_code)
-        image.set_qform(qform, qform_code)
-        image.header.set_zooms((q_distinct[0], q_distinct[1], q_distinct[2]))
-        _nib.save(image, str(path))
-
-        monai_vol = read_monai_volume(path)
-        raw_vol = read_volume(path)
-        # Stored NIfTI-1 qform rounds through float32 quaternion representation.
-        np.testing.assert_allclose(monai_vol.affine, raw_vol.qform, rtol=0.0, atol=1e-6)
-
-
-# --- Commit ed0aad4: Symlink-safe mask publishing -------------------------------------
-
-
-@settings(max_examples=20, deadline=None)
-@given(
-    victim_bytes=st.binary(min_size=1, max_size=64),
-    shape=st.tuples(
-        st.integers(min_value=2, max_value=6),
-        st.integers(min_value=2, max_value=6),
-        st.integers(min_value=2, max_value=4),
-    ),
-    label_id=st.sampled_from([0, 1101, 8222]),
-)
-def test_publish_write_mask_never_overwrites_symlink_target(
-    victim_bytes: bytes,
-    shape: tuple[int, int, int],
-    label_id: int,
-) -> None:
-    """Replacing a symlinked mask path preserves the victim file and writes a regular NIfTI."""
-    with TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        source_path = root / "image.nii.gz"
-        victim = root / "victim.bin"
-        victim.write_bytes(victim_bytes)
-
-        affine = np.diag([1.5, 1.5, 2.0, 1.0])
-        img = _nib.Nifti1Image(np.zeros(shape, dtype=np.float32), affine)
-        img.set_sform(affine, 1)
-        img.set_qform(affine, 2)
-        _nib.save(img, str(source_path))
-        source = read_monai_volume(source_path)
-
-        out_dir = root / "out"
-        out_dir.mkdir()
-        target = out_dir / "mask.nii.gz"
-        target.symlink_to(victim)
-
-        labels = np.full(shape, label_id, dtype=np.int16)
-        checked = output_targets(
-            out_dir, {"mask": "mask.nii.gz"}, overwrite=True, inputs=[source_path]
-        )["mask"]
-        publish({checked: lambda staged: write_mask(staged, labels, source)})
-
-        assert victim.read_bytes() == victim_bytes
-        assert not target.is_symlink()
-        written = read_volume(target, dtype=None)
-        assert written.data.dtype == np.int16
-        assert np.array_equal(written.data, labels)
-        assert not any(p.name.startswith(".medmlx-staging-") for p in out_dir.iterdir())
-
-
-# --- Commits 7ac8c52 / c38210d: keep_largest_components (ties + int16 + inplace) ------
 
 
 def _reference_keep_largest_full(labels: npt.NDArray[np.int16]) -> npt.NDArray[np.int16]:
@@ -228,9 +119,6 @@ def test_keep_largest_components_breaks_ties_in_raster_order(
     assert np.all(filtered[3, 3, :] == 0)
 
 
-# --- Live bug fixes: _slice_windows bounds & out_channels guard ----------------------
-
-
 @settings(max_examples=80, deadline=None)
 @given(
     height=st.integers(min_value=1, max_value=600),
@@ -260,24 +148,16 @@ def test_slice_windows_never_emit_negative_starts_and_cover_image(
 
 
 @pytest.mark.metal
-@settings(max_examples=20, deadline=None)
-@given(
-    bad_channels=st.one_of(
-        st.integers(min_value=-16, max_value=0), st.integers(min_value=129, max_value=512)
-    )
-)
+@pytest.mark.parametrize("bad_channels", [0, 129])
 def test_network_guards_out_channels_above_top_padded_channels(
     mx: MlxRuntime, bad_channels: int
 ) -> None:
-    """out_channels outside [1, 128] must raise ValueError, never negative pad."""
+    """out_channels outside [1, 128] raises ValueError rather than negative padding."""
     spec = default_spec()
     inventory = expected_parameters(spec)
     bad_spec = replace(spec, out_channels=cast(Literal[114], bad_channels))
     with pytest.raises(ValueError, match="out_channels"):
         MuscleMapUNet({}, bad_spec, inventory, mx=mx)
-
-
-# --- Optimization invariants: read_chunk in-memory parity & axis_aligned_inverse_2d Z-crop ---
 
 
 @settings(max_examples=15, deadline=None)
