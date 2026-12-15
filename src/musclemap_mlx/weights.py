@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import cast
 
 from medmlx_core.runtime import import_mlx
-from medmlx_core.typing import MlxRuntime
 from medmlx_core.weights import load_tensors
 
 from musclemap_mlx.config import (
@@ -35,7 +33,7 @@ def load_network(
         AssetNotReadyError: The file cannot be loaded or its inventory differs.
         MissingDependencyError: MLX or Metal is unavailable.
     """
-    runtime = cast(MlxRuntime, import_mlx())
+    runtime = import_mlx()
     expected = inventory or expected_parameters(spec)
     weights = load_tensors(path, model_id=MODEL_ID, label="MuscleMap", shapes=expected.shapes)
     runtime.eval(list(weights.values()))

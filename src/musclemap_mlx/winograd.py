@@ -23,58 +23,26 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Literal
 
 from medmlx_core.typing import MlxRuntime
+from medmlx_core.winograd import (
+    WINOGRAD_LANE_INDEX,
+    WINOGRAD_TABLES,
+    WinogradConv2D,
+)
+from medmlx_core.winograd import uses_winograd as uses_winograd
 
 from musclemap_mlx.config import LEAKY_SLOPE
 
 if TYPE_CHECKING:
     from mlx.core import array
 
-# How a kernel reads its image: as stored, instance-normalized from per-channel
-# statistics, or as a sliding-window blend divided by the summed window weights.
-type _Read = Literal["stored", "normalized", "blended"]
-
-# Rows are the interpolation points 0, +-1, +-2, +-1/2 and infinity.
-_TABLES = """
-#include <metal_simdgroup>
-#include <metal_simdgroup_matrix>
-
-constant float WINOGRAD_INPUT[8][8] = {
-    {1.00f, 0.00f, 0.00f, 0.00f, 0.00f, 0.00f, 0.00f, 0.00f},
-    {0.00f, 1.00f, -1.00f, 0.50f, -0.50f, 2.00f, -2.00f, -1.00f},
-    {-5.25f, 1.00f, 1.00f, 0.25f, 0.25f, 4.00f, 4.00f, 0.00f},
-    {0.00f, -4.25f, 4.25f, -2.50f, 2.50f, -2.50f, 2.50f, 5.25f},
-    {5.25f, -4.25f, -4.25f, -1.25f, -1.25f, -5.00f, -5.00f, 0.00f},
-    {0.00f, 1.00f, -1.00f, 2.00f, -2.00f, 0.50f, -0.50f, -5.25f},
-    {-1.00f, 1.00f, 1.00f, 1.00f, 1.00f, 1.00f, 1.00f, 0.00f},
-    {0.00f, 0.00f, 0.00f, 0.00f, 0.00f, 0.00f, 0.00f, 1.00f},
-};
-constant float WINOGRAD_OUTPUT[8][8] = {
-    {1.00f, 0.00f, 0.00f, 0.00f, 0.00f, 0.00f, 0.00f, 0.00f},
-    {1.00f, 1.00f, 1.00f, 1.00f, 1.00f, 1.00f, 0.00f, 0.00f},
-    {1.00f, -1.00f, 1.00f, -1.00f, 1.00f, -1.00f, 0.00f, 0.00f},
-    {1.00f, 2.00f, 4.00f, 8.00f, 16.00f, 32.00f, 0.00f, 0.00f},
-    {1.00f, -2.00f, 4.00f, -8.00f, 16.00f, -32.00f, 0.00f, 0.00f},
-    {1.00f, 0.50f, 0.25f, 0.125f, 0.0625f, 0.03125f, 0.00f, 0.00f},
-    {1.00f, -0.50f, 0.25f, -0.125f, 0.0625f, -0.03125f, 0.00f, 0.00f},
-    {0.00f, 0.00f, 0.00f, 0.00f, 0.00f, 1.00f, 0.00f, 0.00f},
-};
-constant float WINOGRAD_FILTER[8][8] = {
-    {1.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00},
-    {-2.0 / 9.00, -2.0 / 9.00, -2.0 / 9.00, 0.00, 0.00, 0.00, 0.00, 0.00},
-    {-2.0 / 9.00, 2.0 / 9.00, -2.0 / 9.00, 0.00, 0.00, 0.00, 0.00, 0.00},
-    {1.0 / 90.0, 1.0 / 45.0, 2.0 / 45.0, 0.00, 0.00, 0.00, 0.00, 0.00},
-    {1.0 / 90.0, -1.0 / 45.0, 2.0 / 45.0, 0.00, 0.00, 0.00, 0.00, 0.00},
-    {32.0 / 45.0, 16.0 / 45.0, 8.0 / 45.0, 0.00, 0.00, 0.00, 0.00, 0.00},
-    {32.0 / 45.0, -16.0 / 45.0, 8.0 / 45.0, 0.00, 0.00, 0.00, 0.00, 0.00},
-    {0.00, 0.00, 1.00, 0.00, 0.00, 0.00, 0.00, 0.00},
-};
-
-"""
+# How a fused kernel reads its image: instance-normalized from per-channel statistics,
+# or as a sliding-window blend divided by the summed window weights.
+type _Read = Literal["normalized", "blended"]
 
 # Instance normalization and LeakyReLU of one stored value from its channel statistics
 # (bias, shift, mean, 1 / std): the arithmetic of the fused normalization kernel in
 # ``network.py``, rounded to T like the tensor that kernel writes.
-_HEADER = _TABLES + f"""
+_HEADER = WINOGRAD_TABLES + f"""
 template <typename T>
 inline T normalize(T x, float4 stat) {{
     float v = ((float(x) + stat.x) - stat.y) - stat.z;
@@ -91,44 +59,6 @@ _STATISTICS = """const float4 stat = ((const device float4*)statistics)[
 # The summed window weights of pixel (y, x) of image ``tile.z``.
 _WEIGHT = "weights[((size_t)tile.z * H + y) * W + x]"
 
-# A SIMD group of 32 lanes holds one 8x8 simdgroup_matrix; each lane owns the two
-# neighbouring elements (sm, sn) and (sm, sn + 1).
-_LANE = """
-    const ushort lane = thread_index_in_simdgroup;
-    const ushort group = simdgroup_index_in_threadgroup;
-    const short quad = lane / 4;
-    const short sm = (quad & 4) + (lane / 2) % 4;
-    const short sn = (quad & 2) * 2 + (lane % 2) * 2;
-"""
-
-# (O, 3, 3, C) filters to (64, C, O). One SIMD group transforms one output filter.
-_FILTER_SOURCE = (
-    _LANE
-    + """
-    const int C = filters_shape[3];
-    const int O = filters_shape[0];
-    const size_t filter = (size_t)threadgroup_position_in_grid.x * 4 + group;
-    simdgroup_matrix<float, 8, 8> G;
-    G.thread_elements()[0] = WINOGRAD_FILTER[sm][sn];
-    G.thread_elements()[1] = WINOGRAD_FILTER[sm][sn + 1];
-    simdgroup_matrix<float, 8, 8> Gt;
-    Gt.thread_elements()[0] = WINOGRAD_FILTER[sn][sm];
-    Gt.thread_elements()[1] = WINOGRAD_FILTER[sn + 1][sm];
-    const device T* taps = filters + filter * 9 * C;
-    const size_t first = (size_t)(sm * 8 + sn) * C * O + filter;
-    const size_t second = (size_t)(sm * 8 + sn + 1) * C * O + filter;
-    for (int c = 0; c < C; ++c) {
-        simdgroup_matrix<float, 8, 8> g;
-        g.thread_elements()[0] = (sm < 3 && sn < 3) ? taps[(sm * 3 + sn) * C + c] : T(0);
-        g.thread_elements()[1] =
-            (sm < 3 && sn + 1 < 3) ? taps[(sm * 3 + sn + 1) * C + c] : T(0);
-        simdgroup_matrix<float, 8, 8> transformed = (G * g) * Gt;
-        out[first + (size_t)c * O] = static_cast<T>(transformed.thread_elements()[0]);
-        out[second + (size_t)c * O] = static_cast<T>(transformed.thread_elements()[1]);
-    }
-"""
-)
-
 
 def _input_source(read: _Read) -> str:
     """(N, H, W, C) to (64, tiles, C), reading zero outside the image.
@@ -140,7 +70,6 @@ def _input_source(read: _Read) -> str:
     """
     stored = "image[((size_t)y * W + x) * C + base + lane]"
     load = {
-        "stored": stored,
         "normalized": f"normalize({stored}, stat)",
         "blended": f"{stored} / {_WEIGHT}",
     }[read]
@@ -192,12 +121,12 @@ def _input_source(read: _Read) -> str:
         }
     }
 """
-    return _LANE + source.replace(
+    return WINOGRAD_LANE_INDEX + source.replace(
         "STATISTICS", _STATISTICS if read == "normalized" else ""
     ).replace("LOAD", load)
 
 
-def _output_source(residual: _Read | None) -> str:
+def _output_source(residual: _Read) -> str:
     """(64, tiles, O) products to (N, H, W, O); each SIMD group writes a 3x3 quadrant.
 
     A ``residual`` adds a bias and then the convolution's own input, read from the
@@ -205,16 +134,14 @@ def _output_source(residual: _Read | None) -> str:
     """
     value = "shared[kh + h][kw + w][lane]"
     statistics = _STATISTICS if residual == "normalized" else ""
-    if residual is not None:
-        added = {
-            "stored": "residual[offset]",
-            "normalized": "normalize(residual[offset], stat)",
-            "blended": f"residual[offset] / {_WEIGHT}",
-        }[residual]
-        # Two sums, each rounded to T, like the elementwise (conv + bias) + residual.
-        value = f"static_cast<T>(static_cast<T>({value} + bias[base + lane]) + {added})"
+    added = {
+        "normalized": "normalize(residual[offset], stat)",
+        "blended": f"residual[offset] / {_WEIGHT}",
+    }[residual]
+    # Two sums, each rounded to T, like the elementwise (conv + bias) + residual.
+    value = f"static_cast<T>(static_cast<T>({value} + bias[base + lane]) + {added})"
     return (
-        _LANE
+        WINOGRAD_LANE_INDEX
         + f"""
     const int H = image_shape[0];
     const int W = image_shape[1];
@@ -267,47 +194,16 @@ def _output_source(residual: _Read | None) -> str:
     )
 
 
-def uses_winograd(batch: int, height: int, width: int, c_in: int, c_out: int) -> bool:
-    """Return whether MLX 0.32.5 runs this 3x3, stride-1 convolution through Winograd."""
-    return (
-        batch * height * width >= 4096
-        and c_in + c_out >= 256
-        and c_in % 32 == 0
-        and c_out % 32 == 0
-    )
-
-
-class WinogradConv:
-    """3x3, stride-1, zero-padded convolution on channel-last float16 or float32 arrays."""
+class WinogradConv(WinogradConv2D):
+    """3x3, stride-1, zero-padded convolution and fused MuscleMap residual stages."""
 
     def __init__(self, mx: MlxRuntime) -> None:
-        self._mx = mx
-        self._filter_kernel = mx.fast.metal_kernel(
-            name="winograd_filter_transform",
-            input_names=["filters"],
-            output_names=["out"],
-            source=_FILTER_SOURCE,
-            header=_HEADER,
-        )
-        self._input_kernel = mx.fast.metal_kernel(
-            name="winograd_input_transform",
-            input_names=["inp"],
-            output_names=["out"],
-            source=_input_source("stored"),
-            header=_HEADER,
-        )
+        super().__init__(mx)
         self._normalized_input_kernel = mx.fast.metal_kernel(
             name="winograd_input_transform_normalized",
             input_names=["inp", "statistics"],
             output_names=["out"],
             source=_input_source("normalized"),
-            header=_HEADER,
-        )
-        self._output_kernel = mx.fast.metal_kernel(
-            name="winograd_output_transform",
-            input_names=["products", "image_shape"],
-            output_names=["out"],
-            source=_output_source(None),
             header=_HEADER,
         )
         self._normalized_output_kernel = mx.fast.metal_kernel(
@@ -331,51 +227,6 @@ class WinogradConv:
             source=_output_source("blended"),
             header=_HEADER,
         )
-
-    def prepare(self, filters: array) -> array:
-        """Transform ``(O, 3, 3, C)`` filters to the ``(64, C, O)`` layout of :meth:`__call__`.
-
-        ``O`` must be a multiple of four. The result is lazy; evaluate it once and reuse it.
-        """
-        c_out, _, _, c_in = (int(size) for size in filters.shape)
-        return self._filter_kernel(
-            inputs=[filters],
-            template=[("T", filters.dtype)],
-            grid=(32 * (c_out // 4), 4, 1),
-            threadgroup=(32, 4, 1),
-            output_shapes=[(64, c_in, c_out)],
-            output_dtypes=[filters.dtype],
-        )[0]
-
-    def __call__(self, x: array, prepared: array) -> array:
-        """Convolve ``(N, H, W, C)`` with prepared filters and return ``(N, H, W, O)``.
-
-        ``C`` and ``O`` must be multiples of 32 and both arrays must share one floating
-        dtype.
-        """
-        batch, height, width, c_in = (int(size) for size in x.shape)
-        tiles_h = -(-height // 6)
-        tiles_w = -(-width // 6)
-        grid = (32 * tiles_w, 2 * tiles_h, 2 * batch)
-        threadgroup = (32, 2, 2)
-        encoded = self._input_kernel(
-            inputs=[x],
-            template=[("T", x.dtype)],
-            grid=grid,
-            threadgroup=threadgroup,
-            output_shapes=[(64, batch * tiles_h * tiles_w, c_in)],
-            output_dtypes=[x.dtype],
-        )[0]
-        products = self._mx.matmul(encoded, prepared)
-        image_shape = self._mx.array([height, width], dtype=self._mx.int32)
-        return self._output_kernel(
-            inputs=[products, image_shape],
-            template=[("T", x.dtype)],
-            grid=grid,
-            threadgroup=threadgroup,
-            output_shapes=[(batch, height, width, int(prepared.shape[2]))],
-            output_dtypes=[x.dtype],
-        )[0]
 
     def normalized_residual(
         self, raw: array, statistics: array, prepared: array, bias: array

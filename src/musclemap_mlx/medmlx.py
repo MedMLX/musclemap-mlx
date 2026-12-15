@@ -23,7 +23,6 @@ from medmlx_core.errors import (
 )
 from medmlx_core.outputs import artifact
 from medmlx_core.runtime import import_mlx
-from medmlx_core.typing import MlxRuntime
 from medmlx_core.weights import weights_file, weights_revision
 
 from musclemap_mlx.config import (
@@ -153,7 +152,7 @@ def run(
     volume = read_monai_volume(source)
     weights = weights_file(MODEL_ID, weights_path, CONVERTED_NAME)
     spec = _load_spec(weights)
-    mx = cast(MlxRuntime, import_mlx())
+    mx = import_mlx()
     mx.reset_peak_memory()
     from musclemap_mlx.pipeline import infer_volume
     from musclemap_mlx.weights import load_network

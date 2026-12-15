@@ -56,7 +56,7 @@ def mx() -> MlxRuntime:
         pytest.skip("MuscleMap native tests require macOS arm64 with MLX Metal")
     from medmlx_core.runtime import import_mlx
 
-    return cast(MlxRuntime, import_mlx())
+    return import_mlx()
 
 
 @pytest.fixture
