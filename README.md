@@ -7,7 +7,7 @@ Segment 113 muscles and bones in whole-body MRI or CT scans with MuscleMap v1.4.
 [![PyPI](https://img.shields.io/pypi/v/musclemap-mlx)](https://pypi.org/project/musclemap-mlx/)
 [![Python](https://img.shields.io/pypi/pyversions/musclemap-mlx)](https://pypi.org/project/musclemap-mlx/)
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/musclemap-mlx.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
-[![License](https://img.shields.io/badge/License-MIT-blue)](https://github.com/MedMLX/musclemap-mlx/blob/v0.4.0/LICENSE)
+[![License](https://img.shields.io/badge/License-MIT-blue)](https://github.com/MedMLX/musclemap-mlx/blob/v0.5.0/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX/musclemap-mlx)
 [![MedMLX](https://img.shields.io/badge/MedMLX-A51C30)](https://github.com/MedMLX/medmlx)
@@ -33,7 +33,7 @@ Segment 113 muscles and bones in whole-body MRI or CT scans with MuscleMap v1.4.
 ```bash
 uv venv --python 3.13
 source .venv/bin/activate
-uv pip install "musclemap-mlx>=0.4.0"
+uv pip install "musclemap-mlx>=0.5.0"
 ```
 
 ## Run
@@ -145,4 +145,4 @@ For Codex, use `codex mcp add medmlx -- "$MEDMLX" serve --root "$HOME/medmlx-wor
 
 ## License
 
-[MIT](https://github.com/MedMLX/musclemap-mlx/blob/v0.4.0/LICENSE). See [upstream license](https://github.com/MedMLX/musclemap-mlx/blob/v0.4.0/UPSTREAM_LICENSE) and [third-party notices](https://github.com/MedMLX/musclemap-mlx/blob/v0.4.0/THIRD_PARTY_NOTICES.md). Model weights retain their publisher terms ([Zenodo record 21929873](https://zenodo.org/records/21929873), MIT).
+[MIT](https://github.com/MedMLX/musclemap-mlx/blob/v0.5.0/LICENSE). See [upstream license](https://github.com/MedMLX/musclemap-mlx/blob/v0.5.0/UPSTREAM_LICENSE) and [third-party notices](https://github.com/MedMLX/musclemap-mlx/blob/v0.5.0/THIRD_PARTY_NOTICES.md). Model weights retain their publisher terms ([Zenodo record 21929873](https://zenodo.org/records/21929873), MIT).
