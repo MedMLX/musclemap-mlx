@@ -14,7 +14,7 @@ Segment 113 muscles and bones in whole-body MRI or CT scans with MuscleMap v1.4.
 
 <a href="https://medmlx.org/models/musclemap-mlx/"><img src="https://raw.githubusercontent.com/MedMLX/musclemap-mlx/main/docs/example.png" alt="Posterior 3D surface render of MuscleMap muscle and bone labels from neck to thigh, beside an axial CT slice through both hips with the hip and thigh muscles, pelvis and femora labeled" width="100%"></a>
 
-<sub>Whole-body CT from <a href="https://huggingface.co/datasets/YongchengYAO/autoPET-III-Lite">autoPET-III</a>, resampled to 1.5 mm and segmented with the default settings. Surfaces and contours are smoothed for display.</sub>
+<sub>Whole-body CT from [autoPET-III-Lite](https://huggingface.co/datasets/YongchengYAO/autoPET-III-Lite) ([CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/)), resampled to 1.5 mm and segmented with default settings. Surfaces and contours are smoothed for display.</sub>
 
 [Model guide](https://medmlx.org/models/musclemap-mlx/) · [Weights](https://huggingface.co/MedMLX/musclemap-mlx) · [Original model](https://github.com/MuscleMap/MuscleMap)
 
