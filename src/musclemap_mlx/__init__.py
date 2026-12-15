@@ -6,15 +6,20 @@ from importlib.metadata import version
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from musclemap_mlx.medmlx import load_model as load_model
     from musclemap_mlx.medmlx import run as run
 
-__all__ = ["run"]
+__all__ = ["load_model", "run"]
 
 
 def __getattr__(name: str) -> object:
-    """Resolve ``__version__`` and ``run`` on first access, keeping MLX out of the import."""
+    """Resolve ``__version__`` and the runner names on first access, without importing MLX."""
     if name == "__version__":
         return version("musclemap-mlx")
+    if name == "load_model":
+        from musclemap_mlx.medmlx import load_model
+
+        return load_model
     if name == "run":
         from musclemap_mlx.medmlx import run
 

@@ -14,7 +14,7 @@ from __future__ import annotations
 import os
 import time
 from pathlib import Path
-from typing import Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 from medmlx_core.declarations import ModelDeclaration
 from medmlx_core.errors import (
@@ -44,12 +44,20 @@ _WEIGHTS_HINT = (
     "or pass a folder containing model.safetensors as weights_path."
 )
 
+if TYPE_CHECKING:
+    import numpy as np
+    from medmlx_core.typing import MlxRuntime
+    from medmlx_core.volumes import Volume
+
+    from musclemap_mlx.network import MuscleMapUNet, Precision
+
 _SPEC = default_spec()
 MODEL: ModelDeclaration = {
     "id": MODEL_ID,
     "label": "MuscleMap v1.4 whole-body",
     "task": "segmentation",
     "run": "musclemap_mlx.medmlx:run",
+    "cohort": "musclemap_mlx.medmlx:load_model",
     "input_requirements": [
         {"images": {"image_path": {"modality": "MRI"}}},
         {"images": {"image_path": {"modality": "CT"}}},
@@ -86,7 +94,8 @@ def run(
     slice runs through the 114-channel native MLX UNet with 90% Gaussian window
     overlap by default. Logits are resampled back to the reader grid before argmax,
     and the largest 6-connected component of each anatomical label is kept. The
-    output uses the original 113 anatomical IDs, not channel indices.
+    output uses the original 113 anatomical IDs, not channel indices. To segment
+    several volumes with one loaded network, use :func:`load_model`.
 
     Args:
         image_path: 3D NIfTI (``.nii`` or ``.nii.gz``). Meter and micron headers
@@ -123,14 +132,118 @@ def run(
             fails.
         MissingDependencyError: MLX or its Metal device is unavailable.
     """
-    import numpy as np
-    from medmlx_core.files import input_file, output_targets, publish
-    from medmlx_core.transforms import axis_codes
+    started = time.perf_counter()
+    source = _source(image_path, chunk_size, overlap_percent)
+    _check_precision(precision)
+    mask_path = _mask_target(source, output_dir, overwrite)
     from medmlx_core.volumes import read_monai_volume
 
-    from musclemap_mlx.geometry import write_mask
+    volume = read_monai_volume(source)
+    weights = weights_file(MODEL_ID, weights_path, CONVERTED_NAME)
+    spec = _load_spec(weights)
+    mx = import_mlx()
+    mx.reset_peak_memory()
+    network = _load_network(weights, spec, precision)
+    return _segment(
+        network, mx, spec, volume, mask_path,
+        chunk_size=chunk_size, overlap_percent=overlap_percent, precision=precision,
+        revision=weights_revision(weights.parent), started=started,
+    )
 
-    started = time.perf_counter()
+
+class MuscleMapModel:
+    """One loaded MuscleMap network reused for serial volumes until :meth:`close`.
+
+    Weight admission and network construction happen once, for one ``precision``;
+    each :meth:`run` call then has the one-shot :func:`run` contract for one volume.
+    The model owns only the network: volumes, logits and masks belong to each call,
+    and MLX's buffer cache is cleared after each call. ``weights_revision`` is read
+    at loading.
+    """
+
+    def __init__(
+        self,
+        *,
+        weights_path: str | os.PathLike[str] | None = None,
+        precision: Literal["source-fp32", "fast-fp16"] = DEFAULT_PRECISION,
+    ) -> None:
+        """Admit and load the checkpoint, raising like :func:`run`."""
+        _check_precision(precision)
+        weights = weights_file(MODEL_ID, weights_path, CONVERTED_NAME)
+        self._spec = _load_spec(weights)
+        self._mx = import_mlx()
+        self._precision = precision
+        self._revision = weights_revision(weights.parent)
+        self._network: MuscleMapUNet | None = _load_network(weights, self._spec, precision)
+
+    def run(
+        self,
+        *,
+        image_path: str | os.PathLike[str],
+        output_dir: str | os.PathLike[str],
+        chunk_size: int | None = None,
+        overlap_percent: int = DEFAULT_OVERLAP_PERCENT,
+        overwrite: bool = False,
+    ) -> dict[str, object]:
+        """Segment one volume with the loaded network; see :func:`run`.
+
+        Raises:
+            RuntimeError: The model is closed.
+        """
+        network = self._network
+        if network is None:
+            raise RuntimeError("MuscleMap model is closed")
+        started = time.perf_counter()
+        source = _source(image_path, chunk_size, overlap_percent)
+        mask_path = _mask_target(source, output_dir, overwrite)
+        try:
+            from medmlx_core.volumes import read_monai_volume
+
+            volume = read_monai_volume(source)
+            self._mx.reset_peak_memory()
+            return _segment(
+                network, self._mx, self._spec, volume, mask_path,
+                chunk_size=chunk_size, overlap_percent=overlap_percent,
+                precision=self._precision, revision=self._revision, started=started,
+            )
+        finally:
+            # Return this case's freed buffers so the next case starts from the
+            # resident weights alone, as a one-shot run in a new process would.
+            self._mx.clear_cache()
+
+    def close(self) -> None:
+        """Release the network; later :meth:`run` calls raise ``RuntimeError``."""
+        self._network = None
+        self._mx.clear_cache()
+
+    def __enter__(self) -> MuscleMapModel:
+        """Return this model for a ``with`` block that closes it on exit."""
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        """Close the model."""
+        self.close()
+
+
+def load_model(
+    *,
+    weights_path: str | os.PathLike[str] | None = None,
+    precision: Literal["source-fp32", "fast-fp16"] = DEFAULT_PRECISION,
+) -> MuscleMapModel:
+    """Load MuscleMap once to segment several volumes, or for a MedMLX cohort.
+
+    ``weights_path`` and ``precision`` have their meaning in :func:`run`. Close the
+    returned model, or use it as a context manager, to release it.
+    """
+    return MuscleMapModel(weights_path=weights_path, precision=precision)
+
+
+def _source(
+    image_path: str | os.PathLike[str], chunk_size: int | None, overlap_percent: int
+) -> Path:
+    """Return the input path after the preflight checks of the per-case arguments."""
+    from medmlx_core.files import input_file
+
     source = input_file("image_path", image_path)
     if not source.name.lower().endswith((".nii", ".nii.gz")):
         raise InvalidInputError(f"image_path must be a .nii or .nii.gz file: {source}")
@@ -145,21 +258,56 @@ def run(
         raise InvalidInputError("overlap_percent must be an integer in [0, 99]")
     if not 0 <= overlap_percent < 100:
         raise InvalidInputError("overlap_percent must be in [0, 99]")
+    return source
+
+
+def _check_precision(precision: str) -> None:
+    """Reject an unknown precision."""
     if precision not in _PRECISIONS:
         raise InvalidInputError(f"precision must be one of {', '.join(_PRECISIONS)}")
-    mask_path = output_targets(
+
+
+def _mask_target(source: Path, output_dir: str | os.PathLike[str], overwrite: bool) -> Path:
+    """Return the mask path after the output collision and input alias checks."""
+    from medmlx_core.files import output_targets
+
+    return output_targets(
         output_dir, {"mask": OUTPUT_NAME}, overwrite=overwrite, inputs=[source]
     )["mask"]
-    volume = read_monai_volume(source)
-    weights = weights_file(MODEL_ID, weights_path, CONVERTED_NAME)
-    spec = _load_spec(weights)
-    mx = import_mlx()
-    mx.reset_peak_memory()
-    from musclemap_mlx.pipeline import infer_volume
+
+
+def _load_network(weights: Path, spec: ModelSpec, precision: Precision) -> MuscleMapUNet:
+    """Build the network from the converted tensors."""
     from musclemap_mlx.weights import load_network
 
     try:
-        network = load_network(weights, spec, precision=precision)
+        return load_network(weights, spec, precision=precision)
+    except (ValueError, RuntimeError) as error:
+        raise ModelExecutionError(f"MuscleMap inference failed: {error}") from error
+
+
+def _segment(
+    network: MuscleMapUNet,
+    mx: MlxRuntime,
+    spec: ModelSpec,
+    volume: Volume[np.float32],
+    mask_path: Path,
+    *,
+    chunk_size: int | None,
+    overlap_percent: int,
+    precision: str,
+    revision: str | None,
+    started: float,
+) -> dict[str, object]:
+    """Infer one volume, then write and describe its mask."""
+    import numpy as np
+    from medmlx_core.files import publish
+    from medmlx_core.transforms import axis_codes
+
+    from musclemap_mlx.geometry import write_mask
+    from musclemap_mlx.pipeline import infer_volume
+
+    try:
         labels, chunk_used, chunked = infer_volume(
             volume.data,
             volume.affine,
@@ -195,7 +343,7 @@ def run(
             )
         },
         "details": {
-            "weights_revision": weights_revision(weights.parent),
+            "weights_revision": revision,
             "labels": [dict(item) for item in spec.label_details],
             "voxel_counts": counts,
             "shape": [int(value) for value in labels.shape],

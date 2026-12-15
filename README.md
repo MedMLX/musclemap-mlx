@@ -49,6 +49,17 @@ Weights download from [`MedMLX/musclemap-mlx`](https://huggingface.co/MedMLX/mus
 on first use; `musclemap-mlx download` or `medmlx setup musclemap` downloads ahead of
 time. For local weights, pass `weights_path` as a folder containing `model.safetensors`.
 
+To segment several volumes with one loaded network, use `load_model`. It takes
+`weights_path` and `precision`; each `model.run` call takes the other arguments of `run`:
+
+```python
+from musclemap_mlx import load_model
+
+with load_model() as model:
+    for case in ["case1", "case2"]:
+        model.run(image_path=f"{case}.nii.gz", output_dir=f"out/{case}")
+```
+
 To try it on a small public MRI from TotalSegmentator's test data:
 
 ```bash
