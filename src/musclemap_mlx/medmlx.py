@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 from typing import Literal, cast
 
+from medmlx_core.declarations import ModelDeclaration
 from medmlx_core.errors import (
     AssetNotReadyError,
     InvalidInputError,
@@ -45,7 +46,7 @@ _WEIGHTS_HINT = (
 )
 
 _SPEC = default_spec()
-MODEL = {
+MODEL: ModelDeclaration = {
     "id": MODEL_ID,
     "label": "MuscleMap v1.4 whole-body",
     "task": "segmentation",
