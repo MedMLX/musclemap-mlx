@@ -30,6 +30,24 @@ LEAKY_SLOPE = 0.01
 CROP_MARGIN = 20
 PAD_SIZE = (256, 256, 1)
 
+INSTNORM_LEAKY_HEADER = f"""
+inline float medmlx_instnorm_leaky(
+    float x, float bias, float shift, float mean_rel, float inv_std
+) {{
+    float v = ((x + bias) - shift) - mean_rel;
+    v *= inv_std;
+    return v >= 0.0f ? v : v * {LEAKY_SLOPE}f;
+}}
+
+inline float4 medmlx_instnorm_leaky4(
+    float4 x, float4 bias, float4 shift, float4 mean_rel, float4 inv_std
+) {{
+    float4 v = ((x + bias) - shift) - mean_rel;
+    v *= inv_std;
+    return select(v * {LEAKY_SLOPE}f, v, v >= 0.0f);
+}}
+"""
+
 
 @dataclass(frozen=True, slots=True)
 class Label:

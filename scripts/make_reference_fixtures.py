@@ -16,34 +16,96 @@ from __future__ import annotations
 import argparse
 import json
 import time
+from collections.abc import Hashable, Sequence
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Protocol, cast
 
-import nibabel as nib
+import nibabel as nib_runtime
 import numpy as np
+import numpy.typing as npt
 import scipy
 import torch
-from monai.inferers import SliceInferer
-from monai.networks.layers import Norm
-from monai.networks.nets import UNet
-from monai.transforms import (
-    AsDiscreted,
-    Compose,
-    CropForegroundd,
-    EnsureChannelFirstd,
-    EnsureTyped,
-    Invertd,
-    LoadImaged,
-    MapTransform,
-    NormalizeIntensityd,
-    Orientationd,
-    Spacingd,
-    SpatialPadd,
-)
+from assets import verify_assets
+from monai.inferers.inferer import SliceInferer
+from monai.networks.layers.factories import Norm
+from monai.networks.nets.unet import UNet
+from monai.transforms.compose import Compose
+from monai.transforms.croppad.dictionary import CropForegroundd, SpatialPadd
+from monai.transforms.intensity.dictionary import NormalizeIntensityd
+from monai.transforms.io.dictionary import LoadImaged
+from monai.transforms.post.dictionary import AsDiscreted, Invertd
+from monai.transforms.spatial.dictionary import Orientationd, Spacingd
+from monai.transforms.transform import MapTransform
+from monai.transforms.utility.dictionary import EnsureChannelFirstd, EnsureTyped
 from scipy import ndimage as ndi
 
-from musclemap_mlx.assets import verify_assets
 from musclemap_mlx.config import CONFIG_NAME, load_model_config
+
+
+class _NiftiHeader(Protocol):
+    def copy(self) -> _NiftiHeader: ...
+
+    def set_xyzt_units(self, xyz: str, t: str) -> None: ...
+
+    def get_xyzt_units(self) -> tuple[str, str]: ...
+
+
+class _NiftiImage(Protocol):
+    @property
+    def dataobj(self) -> object: ...
+
+    @property
+    def affine(self) -> npt.NDArray[np.float64]: ...
+
+    @property
+    def header(self) -> _NiftiHeader: ...
+
+    def set_qform(self, affine: npt.NDArray[np.float64], code: int) -> None: ...
+
+    def set_sform(self, affine: npt.NDArray[np.float64], code: int) -> None: ...
+
+
+class _Nibabel(Protocol):
+    __version__: str
+
+    def load(self, filename: str) -> _NiftiImage: ...
+
+    def save(self, img: _NiftiImage, filename: str) -> None: ...
+
+    def Nifti1Image(
+        self,
+        dataobj: npt.NDArray[np.generic],
+        affine: npt.NDArray[np.float64],
+        header: _NiftiHeader | None = None,
+    ) -> _NiftiImage: ...
+
+
+class _TransformMetaTensor(Protocol):
+    applied_operations: list[object]
+
+
+class _TorchEntry(Protocol):
+    def manual_seed(self, seed: int) -> object: ...
+
+    def from_numpy(self, ndarray: npt.NDArray[np.generic]) -> torch.Tensor: ...
+
+
+class _NormFactory(Protocol):
+    INSTANCE: str
+
+
+class _ComposeLike(Protocol):
+    transforms: Sequence[object]
+
+
+class _SavezFn(Protocol):
+    def __call__(self, file: Path, /, **kwds: npt.NDArray[np.generic]) -> None: ...
+
+
+_nib = cast(_Nibabel, nib_runtime)
+_torch_fn = cast(_TorchEntry, torch)
+_save_npz = cast(_SavezFn, np.savez_compressed)
 
 SCHEMA_VERSION = 1
 SMALL_SHAPE = (100, 90, 4)
@@ -91,8 +153,8 @@ class SqueezeTransform(MapTransform):
     def __init__(self, keys: tuple[str, ...]) -> None:
         super().__init__(keys)
 
-    def __call__(self, data: dict[str, object]) -> dict[str, object]:
-        output = dict(data)
+    def __call__(self, data: dict[Hashable, object]) -> dict[Hashable, object]:
+        output: dict[Hashable, object] = dict(data)
         for key in self.keys:
             value = output[key]
             if isinstance(value, torch.Tensor) and value.dim() > 3 and value.shape[0] == 1:
@@ -107,8 +169,8 @@ class RemapLabels(MapTransform):
         super().__init__(keys)
         self.id_map = id_map
 
-    def __call__(self, data: dict[str, object]) -> dict[str, object]:
-        output = dict(data)
+    def __call__(self, data: dict[Hashable, object]) -> dict[Hashable, object]:
+        output: dict[Hashable, object] = dict(data)
         for key in self.keys:
             value = output[key]
             if not isinstance(value, torch.Tensor):
@@ -134,7 +196,7 @@ def main(argv: list[str] | None = None) -> int:
     config_path = assets / CONFIG_NAME
     load_model_config(config_path)
     torch.set_num_threads(1)
-    torch.manual_seed(0)
+    _torch_fn.manual_seed(0)
     state = torch.load(
         assets / "contrast_agnostic_wholebody_model.pth",
         map_location="cpu",
@@ -186,7 +248,7 @@ def main(argv: list[str] | None = None) -> int:
     rng = np.random.default_rng(20261102)
     network_input = rng.normal(size=(1, 1, 64, 64)).astype(np.float32)
     with torch.inference_mode():
-        network_logits = network(torch.from_numpy(network_input)).numpy()
+        network_logits = network(_torch_fn.from_numpy(network_input)).numpy()
     np.savez_compressed(
         output / "network64.npz",
         input=network_input,
@@ -255,7 +317,7 @@ def main(argv: list[str] | None = None) -> int:
             "torch": torch.__version__,
             "monai": _module_version("monai"),
             "numpy": np.__version__,
-            "nibabel": nib.__version__,
+            "nibabel": _nib.__version__,
             "scipy": scipy.__version__,
             "torch_threads": torch.get_num_threads(),
         },
@@ -269,9 +331,9 @@ def main(argv: list[str] | None = None) -> int:
         },
     }
     (output / "metadata.json").write_text(
-        json.dumps(metadata, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        json.dumps(metadata, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8"
     )
-    print(json.dumps(metadata, indent=2, sort_keys=True))
+    print(json.dumps(metadata, indent=2, sort_keys=True, allow_nan=False))
     return 0
 
 
@@ -286,7 +348,7 @@ def _record_real(
     if chunk_size < 1:
         raise ValueError("chunk-size must be positive")
     started = time.perf_counter()
-    image = nib.load(str(path))
+    image = _nib.load(str(path))
     data = np.asarray(image.dataobj, dtype=np.float32)
     if data.ndim != 3:
         raise ValueError("A real reference input must be three-dimensional")
@@ -296,39 +358,54 @@ def _record_real(
             end = min(start + chunk_size, data.shape[2])
             chunk = data[..., start:end]
             chunk_path = Path(temporary) / "input.nii"
-            nib.save(nib.Nifti1Image(chunk, image.affine, image.header.copy()), str(chunk_path))
+            _nib.save(_nib.Nifti1Image(chunk, image.affine, image.header.copy()), str(chunk_path))
             transforms, stages, final = _run_stages(chunk_path, config)
             inverted, labels = _run_pipeline(
                 transforms, final, network, config, filter_connected=False
             )
             full[..., start:end] = labels
             prepared = final["image"]
+            if not isinstance(prepared, torch.Tensor):
+                raise TypeError("final image must be a torch.Tensor")
             window = prepared[None, :, :256, :256, :1].squeeze(-1)
             with torch.inference_mode():
                 network_logits = network(window).detach().cpu().numpy()
             np.savez_compressed(
-                output / f"chunk-{start}.npz", input=np.asarray(stages["loaded_data"]),
-                affine=np.asarray(stages["loaded_affine"]),
-                prepared=np.asarray(prepared), network_input=np.asarray(window),
-                network_logits=network_logits, inverted_logits=inverted,
+                output / f"chunk-{start}.npz",
+                input=stages["loaded_data"],
+                affine=stages["loaded_affine"],
+                prepared=np.asarray(prepared.detach().cpu(), dtype=np.float32),
+                network_input=np.asarray(window.detach().cpu(), dtype=np.float32),
+                network_logits=network_logits,
+                inverted_logits=inverted,
             )
             print(f"Recorded slices {start}:{end}", flush=True)
     np.save(output / "labels.npy", connected_chunks(full))
-    metadata = {
+    metadata: dict[str, object] = {
         "upstream_revision": "35a2138a4a3a63be713bae5584632ffc6433b960",
         "checkpoint_record": "https://zenodo.org/records/21929873",
-        "input_name": path.name, "shape": list(data.shape),
-        "affine": image.affine.tolist(), "units": image.header.get_xyzt_units(),
-        "chunk_size": chunk_size, "overlap": 0.9, "dtype": "float32",
-        "torch": torch.__version__, "monai": _module_version("monai"),
-        "numpy": np.__version__, "nibabel": nib.__version__, "scipy": scipy.__version__,
+        "input_name": path.name,
+        "shape": list(data.shape),
+        "affine": image.affine.tolist(),
+        "units": list(image.header.get_xyzt_units()),
+        "chunk_size": chunk_size,
+        "overlap": 0.9,
+        "dtype": "float32",
+        "torch": str(torch.__version__),
+        "monai": _module_version("monai"),
+        "numpy": np.__version__,
+        "nibabel": _nib.__version__,
+        "scipy": scipy.__version__,
         "duration_seconds": time.perf_counter() - started,
     }
-    (output / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
+    (output / "metadata.json").write_text(
+        json.dumps(metadata, indent=2, allow_nan=False) + "\n"
+    )
 
 
 def _network(config_path: Path) -> UNet:
     spec = load_model_config(config_path)
+    norm_type = cast(_NormFactory, Norm).INSTANCE
     return UNet(
         spatial_dims=spec.spatial_dims,
         in_channels=spec.in_channels,
@@ -337,7 +414,7 @@ def _network(config_path: Path) -> UNet:
         act=spec.act,
         strides=spec.strides,
         num_res_units=spec.num_res_units,
-        norm=Norm.INSTANCE,
+        norm=norm_type,
     )
 
 
@@ -364,18 +441,20 @@ def _transforms(config_path: Path) -> Compose:
 
 def _run_stages(
     path: Path, config_path: Path
-) -> tuple[Compose, dict[str, object], dict[str, object]]:
+) -> tuple[Compose, dict[str, npt.NDArray[np.generic]], dict[Hashable, object]]:
     transforms = _transforms(config_path)
-    data: dict[str, object] = {"image": str(path)}
-    stages: dict[str, object] = {}
+    data: dict[Hashable, object] = {"image": str(path)}
+    stages: dict[str, npt.NDArray[np.generic]] = {}
     names = ["loaded", "channel", "orientation", "spacing", "normalize", "crop", "pad", "typed"]
-    for name, transform in zip(names, transforms.transforms, strict=True):
-        data = transform(data)
+    steps = cast(_ComposeLike, transforms).transforms
+    for name, step in zip(names, steps, strict=True):
+        callable_step = cast(_StageCallable, step)
+        data = callable_step(data)
         image = data["image"]
         if isinstance(image, torch.Tensor):
             stages[f"{name}_data"] = np.array(image.detach().cpu(), copy=True)
             affine = getattr(image, "affine", None)
-            if affine is not None:
+            if isinstance(affine, torch.Tensor):
                 stages[f"{name}_affine"] = np.array(affine.detach().cpu(), copy=True)
     if "foreground_start_coord" in data:
         stages["crop_start"] = np.asarray(data["foreground_start_coord"], dtype=np.int64)
@@ -383,9 +462,13 @@ def _run_stages(
     return transforms, stages, data
 
 
+class _StageCallable(Protocol):
+    def __call__(self, data: dict[Hashable, object]) -> dict[Hashable, object]: ...
+
+
 def _invert_logits(
-    transforms: Compose, data: dict[str, object], padded_logits: np.ndarray
-) -> np.ndarray:
+    transforms: Compose, data: dict[Hashable, object], padded_logits: npt.NDArray[np.float32]
+) -> npt.NDArray[np.float32]:
     image = data["image"]
     if not isinstance(image, torch.Tensor):
         raise TypeError("upstream transform did not produce a tensor")
@@ -400,11 +483,12 @@ def _invert_logits(
         to_tensor=True,
         device=torch.device("cpu"),
     )
-    post = {
-        "pred": torch.from_numpy(padded_logits),
+    meta_image = cast(_TransformMetaTensor, image)
+    post: dict[Hashable, object] = {
+        "pred": _torch_fn.from_numpy(padded_logits),
         "image": image,
         "image_meta_dict": data["image_meta_dict"],
-        "image_transforms": image.applied_operations,
+        "image_transforms": meta_image.applied_operations,
     }
     inverted = invert(post)["pred"]
     if not isinstance(inverted, torch.Tensor):
@@ -414,12 +498,12 @@ def _invert_logits(
 
 def _run_pipeline(
     transforms: Compose,
-    data: dict[str, object],
+    data: dict[Hashable, object],
     network: UNet,
     config_path: Path,
     *,
     filter_connected: bool = True,
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.int16]]:
     spec = load_model_config(config_path)
     labels = sorted({label.value for label in spec.labels})
     id_map = {0: 0}
@@ -440,8 +524,10 @@ def _run_pipeline(
         overlap=0.9,
     )
     with torch.inference_mode():
-        prediction = inferer(tensor, network)
-    single = prediction.squeeze(0).squeeze(0)
+        raw_prediction = inferer(tensor, network)
+    if not isinstance(raw_prediction, torch.Tensor):
+        raise TypeError("SliceInferer did not return a tensor")
+    single = raw_prediction.squeeze(0).squeeze(0)
     invert = Invertd(
         keys="pred",
         transform=transforms,
@@ -453,28 +539,32 @@ def _run_pipeline(
         to_tensor=True,
         device=torch.device("cpu"),
     )
-    post = {"pred": single, "image": data["image"], "image_meta_dict": data["image_meta_dict"]}
+    post: dict[Hashable, object] = {
+        "pred": single,
+        "image": data["image"],
+        "image_meta_dict": data["image_meta_dict"],
+    }
     inverted = invert(post)
     inverted_tensor = inverted["pred"]
     if not isinstance(inverted_tensor, torch.Tensor):
         raise TypeError("Invertd did not produce a tensor")
     inverted_logits = np.asarray(inverted_tensor.detach().cpu(), dtype=np.float32)
     discrete = AsDiscreted(keys="pred", argmax=True)(inverted)
-    squeezed = SqueezeTransform(keys=("pred",))(discrete)
+    squeezed = SqueezeTransform(keys=("pred",))(dict(discrete))
     remapped = RemapLabels(keys=("pred",), id_map=inverse_map)(squeezed)
     result = remapped["pred"]
     if not isinstance(result, torch.Tensor):
         raise TypeError("upstream postprocessing did not produce a tensor")
-    labels = np.asarray(result.detach().cpu(), dtype=np.int16)
-    return inverted_logits, connected_chunks(labels) if filter_connected else labels
+    out_labels = np.asarray(result.detach().cpu(), dtype=np.int16)
+    return inverted_logits, connected_chunks(out_labels) if filter_connected else out_labels
 
 
 def _run_chunked_pipeline(
     path: Path, network: UNet, config_path: Path, *, chunk_size: int
-) -> np.ndarray:
-    image = nib.load(str(path))
+) -> npt.NDArray[np.int16]:
+    image = _nib.load(str(path))
     affine = np.asarray(image.affine, dtype=np.float64)
-    data = np.asanyarray(image.dataobj)
+    data = np.asarray(image.dataobj)
     header = image.header.copy()
     full = np.zeros(data.shape, dtype=np.int16)
     depth = int(data.shape[-1])
@@ -482,10 +572,10 @@ def _run_chunked_pipeline(
         end = min(start + chunk_size, depth)
         chunk_path = path.parent / f"chunk_{start}_{end}.nii"
         chunk = np.asarray(data[..., start:end], dtype=np.float32)
-        chunk_image = nib.Nifti1Image(chunk, affine, header.copy())
+        chunk_image = _nib.Nifti1Image(chunk, affine, header.copy())
         chunk_image.set_qform(affine, 1)
         chunk_image.set_sform(affine, 1)
-        nib.save(chunk_image, str(chunk_path))
+        _nib.save(chunk_image, str(chunk_path))
         transforms, _stages, final = _run_stages(chunk_path, config_path)
         _, labels = _run_pipeline(
             transforms, final, network, config_path, filter_connected=False
@@ -524,14 +614,18 @@ def connected_chunks(seg: np.ndarray, connectivity: int = 1) -> np.ndarray:
 
 
 def _save_preprocess(
-    path: Path, image: np.ndarray, stages: dict[str, object], final: dict[str, object]
+    path: Path,
+    image: npt.NDArray[np.float32],
+    stages: dict[str, npt.NDArray[np.generic]],
+    final: dict[Hashable, object],
 ) -> None:
     final_image = final["image"]
     if not isinstance(final_image, torch.Tensor):
         raise TypeError("final transform did not produce a tensor")
-    stages["input"] = image
-    stages["final"] = np.asarray(final_image.detach().cpu())
-    np.savez_compressed(path, **stages)
+    payload: dict[str, npt.NDArray[np.generic]] = dict(stages)
+    payload["input"] = image
+    payload["final"] = np.asarray(final_image.detach().cpu())
+    _save_npz(path, **payload)
 
 
 def _phantom(
@@ -540,21 +634,20 @@ def _phantom(
     radii: tuple[int, int, int],
     *,
     seed: int,
-) -> np.ndarray:
+) -> npt.NDArray[np.float32]:
     rng = np.random.default_rng(seed)
     axes = [np.arange(size, dtype=np.float32) for size in shape]
     grid = np.meshgrid(*axes, indexing="ij")
-    distance = sum(
-        ((coordinate - center[index]) / radii[index]) ** 2
-        for index, coordinate in enumerate(grid)
-    )
+    distance = np.zeros(shape, dtype=np.float32)
+    for index, coordinate in enumerate(grid):
+        distance += ((coordinate - center[index]) / radii[index]) ** 2
     data = np.zeros(shape, dtype=np.float32)
     inside = distance <= 1.0
     phase = distance[inside] * np.float32(np.pi)
     data[inside] = (
         np.float32(40.0)
         + np.float32(30.0) * np.cos(phase)
-        + np.float32(3.0) * rng.normal(size=int(inside.sum())).astype(np.float32)
+        + np.float32(3.0) * rng.normal(size=int(np.count_nonzero(inside))).astype(np.float32)
     )
     data[distance <= 0.12] = np.float32(-25.0)
     return np.ascontiguousarray(data)
@@ -569,7 +662,7 @@ def _slab(shape: tuple[int, int, int]) -> np.ndarray:
 
 
 def _large_slab(shape: tuple[int, int, int]) -> np.ndarray:
-    """A deterministic large volume made by tiling the labelled synthetic phantom.
+    """A deterministic large volume made by tiling the labeled synthetic phantom.
 
     A uniform slab made the released model predict background everywhere; tiling the
     smaller phantom keeps the multi-window and multi-chunk cases numerically active.
@@ -579,12 +672,14 @@ def _large_slab(shape: tuple[int, int, int]) -> np.ndarray:
     return np.ascontiguousarray(tiled[: shape[0], : shape[1], : shape[2]])
 
 
-def _write_nifti(path: Path, data: np.ndarray, affine: np.ndarray) -> None:
-    image = nib.Nifti1Image(data, affine)
+def _write_nifti(
+    path: Path, data: npt.NDArray[np.generic], affine: npt.NDArray[np.float64]
+) -> None:
+    image = _nib.Nifti1Image(data, affine)
     image.set_qform(affine, 1)
     image.set_sform(affine, 1)
     image.header.set_xyzt_units("mm", "sec")
-    nib.save(image, str(path))
+    _nib.save(image, str(path))
 
 
 def _module_version(name: str) -> str:

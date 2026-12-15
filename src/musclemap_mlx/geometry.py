@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import io
 from dataclasses import dataclass, replace
-from importlib import import_module
 from pathlib import Path
 from typing import Protocol, cast
 
@@ -30,6 +29,8 @@ from medmlx_core.transforms import (
     spacing_grid,
 )
 from medmlx_core.volumes import NiftiHeader, Volume, save_nifti
+from nibabel import arraywriters as nib_arraywriters
+from nibabel import volumeutils as nib_volumeutils
 from scipy import ndimage
 
 from musclemap_mlx.config import (
@@ -195,8 +196,8 @@ def read_chunk(volume: Volume[np.float32], start: int, end: int) -> Volume[np.fl
         and (np.isnan(inter) or inter == 0.0)
     ):
         return replace(volume, data=chunk)
-    arraywriters = cast(_ArrayWriters, import_module("nibabel.arraywriters"))
-    volumeutils = cast(_VolumeUtils, import_module("nibabel.volumeutils"))
+    arraywriters = cast(_ArrayWriters, nib_arraywriters)
+    volumeutils = cast(_VolumeUtils, nib_volumeutils)
     writer = arraywriters.make_array_writer(
         chunk, out_dtype, header.has_data_slope, header.has_data_intercept
     )

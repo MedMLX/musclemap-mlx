@@ -20,17 +20,20 @@ the normalized tensor is used twice but never stored.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from functools import lru_cache
 from typing import TYPE_CHECKING, Literal
 
-from medmlx_core.typing import MlxRuntime
+from medmlx_core.typing import MetalKernel, MlxRuntime
 from medmlx_core.winograd import (
     WINOGRAD_LANE_INDEX,
     WINOGRAD_TABLES,
     WinogradConv2D,
+    winograd_conv2d,
 )
 from medmlx_core.winograd import uses_winograd as uses_winograd
 
-from musclemap_mlx.config import LEAKY_SLOPE
+from musclemap_mlx.config import INSTNORM_LEAKY_HEADER
 
 if TYPE_CHECKING:
     from mlx.core import array
@@ -42,15 +45,16 @@ type _Read = Literal["normalized", "blended"]
 # Instance normalization and LeakyReLU of one stored value from its channel statistics
 # (bias, shift, mean, 1 / std): the arithmetic of the fused normalization kernel in
 # ``network.py``, rounded to T like the tensor that kernel writes.
-_HEADER = WINOGRAD_TABLES + f"""
+_HEADER = (
+    WINOGRAD_TABLES
+    + INSTNORM_LEAKY_HEADER
+    + """
 template <typename T>
-inline T normalize(T x, float4 stat) {{
-    float v = ((float(x) + stat.x) - stat.y) - stat.z;
-    v *= stat.w;
-    v = v >= 0.0f ? v : v * {LEAKY_SLOPE}f;
-    return T(v);
-}}
+inline T normalize(T x, float4 stat) {
+    return T(medmlx_instnorm_leaky(float(x), stat.x, stat.y, stat.z, stat.w));
+}
 """
+)
 
 # The statistics of the channel a lane works on; ``tile.z`` is the image.
 _STATISTICS = """const float4 stat = ((const device float4*)statistics)[
@@ -194,39 +198,68 @@ def _output_source(residual: _Read) -> str:
     )
 
 
-class WinogradConv(WinogradConv2D):
-    """3x3, stride-1, zero-padded convolution and fused MuscleMap residual stages."""
+@dataclass(frozen=True, slots=True)
+class _FusedWinogradKernels:
+    normalized_input: MetalKernel
+    normalized_output: MetalKernel
+    blended_input: MetalKernel
+    blended_output: MetalKernel
 
-    def __init__(self, mx: MlxRuntime) -> None:
-        super().__init__(mx)
-        self._normalized_input_kernel = mx.fast.metal_kernel(
+
+@lru_cache(maxsize=4)
+def _fused_kernels(mx: MlxRuntime) -> _FusedWinogradKernels:
+    return _FusedWinogradKernels(
+        normalized_input=mx.fast.metal_kernel(
             name="winograd_input_transform_normalized",
             input_names=["inp", "statistics"],
             output_names=["out"],
             source=_input_source("normalized"),
             header=_HEADER,
-        )
-        self._normalized_output_kernel = mx.fast.metal_kernel(
+        ),
+        normalized_output=mx.fast.metal_kernel(
             name="winograd_output_transform_bias_normalized_residual",
             input_names=["products", "image_shape", "bias", "residual", "statistics"],
             output_names=["out"],
             source=_output_source("normalized"),
             header=_HEADER,
-        )
-        self._blended_input_kernel = mx.fast.metal_kernel(
+        ),
+        blended_input=mx.fast.metal_kernel(
             name="winograd_input_transform_blended",
             input_names=["inp", "weights"],
             output_names=["out"],
             source=_input_source("blended"),
             header=_HEADER,
-        )
-        self._blended_output_kernel = mx.fast.metal_kernel(
+        ),
+        blended_output=mx.fast.metal_kernel(
             name="winograd_output_transform_bias_blended_residual",
             input_names=["products", "image_shape", "bias", "residual", "weights"],
             output_names=["out"],
             source=_output_source("blended"),
             header=_HEADER,
-        )
+        ),
+    )
+
+
+@lru_cache(maxsize=64)
+def _image_shape_mx(mx: MlxRuntime, height: int, width: int) -> array:
+    return mx.array([height, width], dtype=mx.int32)
+
+
+class WinogradConv(WinogradConv2D):
+    """3x3, stride-1, zero-padded convolution and fused MuscleMap residual stages."""
+
+    def __init__(self, mx: MlxRuntime) -> None:
+        self._mx = mx
+        self._base = winograd_conv2d(mx)
+        self._fused = _fused_kernels(mx)
+
+    def prepare(self, filters: array) -> array:
+        """Transform ``(O, 3, 3, C)`` filters via the shared core Winograd kernel."""
+        return self._base.prepare(filters)
+
+    def __call__(self, x: array, prepared: array) -> array:
+        """Convolve ``(N, H, W, C)`` with prepared filters via the shared core kernel."""
+        return self._base(x, prepared)
 
     def normalized_residual(
         self, raw: array, statistics: array, prepared: array, bias: array
@@ -243,7 +276,7 @@ class WinogradConv(WinogradConv2D):
         tiles_w = -(-width // 6)
         grid = (32 * tiles_w, 2 * tiles_h, 2 * batch)
         threadgroup = (32, 2, 2)
-        encoded = self._normalized_input_kernel(
+        encoded = self._fused.normalized_input(
             inputs=[raw, statistics],
             template=[("T", raw.dtype)],
             grid=grid,
@@ -252,8 +285,8 @@ class WinogradConv(WinogradConv2D):
             output_dtypes=[raw.dtype],
         )[0]
         products = self._mx.matmul(encoded, prepared)
-        image_shape = self._mx.array([height, width], dtype=self._mx.int32)
-        return self._normalized_output_kernel(
+        image_shape = _image_shape_mx(self._mx, height, width)
+        return self._fused.normalized_output(
             inputs=[products, image_shape, bias, raw, statistics],
             template=[("T", raw.dtype)],
             grid=grid,
@@ -277,7 +310,7 @@ class WinogradConv(WinogradConv2D):
         tiles_w = -(-width // 6)
         grid = (32 * tiles_w, 2 * tiles_h, 2 * batch)
         threadgroup = (32, 2, 2)
-        encoded = self._blended_input_kernel(
+        encoded = self._fused.blended_input(
             inputs=[blend, weights],
             template=[("T", blend.dtype)],
             grid=grid,
@@ -286,8 +319,8 @@ class WinogradConv(WinogradConv2D):
             output_dtypes=[blend.dtype],
         )[0]
         products = self._mx.matmul(encoded, prepared)
-        image_shape = self._mx.array([height, width], dtype=self._mx.int32)
-        return self._blended_output_kernel(
+        image_shape = _image_shape_mx(self._mx, height, width)
+        return self._fused.blended_output(
             inputs=[products, image_shape, bias, blend, weights],
             template=[("T", blend.dtype)],
             grid=grid,

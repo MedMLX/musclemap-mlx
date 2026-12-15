@@ -103,7 +103,10 @@ def test_keep_largest_components_matches_full_volume_with_ties_and_int16(
 
 @settings(max_examples=30, deadline=None)
 @given(
-    label=st.sampled_from([1, 1101, 8222, -1, -32768, 32767]),
+    label=st.one_of(
+        st.integers(min_value=-32768, max_value=-1),
+        st.integers(min_value=1, max_value=32767),
+    ),
     comp_size=st.integers(min_value=1, max_value=4),
 )
 def test_keep_largest_components_breaks_ties_in_raster_order(
@@ -160,11 +163,11 @@ def test_network_guards_out_channels_above_top_padded_channels(
         MuscleMapUNet({}, bad_spec, inventory, mx=mx)
 
 
+@pytest.mark.parametrize("dtype", [np.int16, np.uint16, np.float32])
 @settings(max_examples=15, deadline=None)
 @given(
-    dtype=st.sampled_from([np.int16, np.uint16, np.float32]),
-    slope=st.sampled_from([1.0, 1.5]),
-    inter=st.sampled_from([0.0, -500.0]),
+    slope=st.floats(min_value=0.25, max_value=4.0, allow_nan=False, allow_infinity=False),
+    inter=st.floats(min_value=-1000.0, max_value=1000.0, allow_nan=False, allow_infinity=False),
     start=st.integers(min_value=0, max_value=2),
     length=st.integers(min_value=1, max_value=3),
 )

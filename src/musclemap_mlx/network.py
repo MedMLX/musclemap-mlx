@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import weakref
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from functools import lru_cache
 from typing import TYPE_CHECKING, Literal
 
 from medmlx_core.errors import MissingDependencyError
@@ -12,6 +14,7 @@ from medmlx_core.typing import MetalKernel, MlxRuntime
 
 from musclemap_mlx.config import (
     INSTANCE_NORM_EPS,
+    INSTNORM_LEAKY_HEADER,
     LEAKY_SLOPE,
     ModelSpec,
     ParameterInventory,
@@ -152,18 +155,18 @@ def _instnorm_source(
     }
 """
     else:
-        write = f"""
+        write = """
     device vec<T, 4>* out4 = (device vec<T, 4>*)(out + (size_t)n * HW * C);
-    if (valid) {{
+    if (valid) {
         float4 inv_std = sh[0][tx];
-        for (uint hw = ty; hw < HW; hw += 32) {{
-            float4 v = ((float4(in4[hw * C4 + c4]) + b4) - shift) - mean_rel;
-            v *= inv_std;
-            v = select(v * {LEAKY_SLOPE}f, v, v >= 0.0f);
-            {res_add}
+        for (uint hw = ty; hw < HW; hw += 32) {
+            float4 v = medmlx_instnorm_leaky4(
+                float4(in4[hw * C4 + c4]), b4, shift, mean_rel, inv_std
+            );
+            """ + res_add + """
             out4[hw * C4 + c4] = vec<T, 4>(v);
-        }}
-    }}
+        }
+    }
 """
     return f"""
     uint c4 = thread_position_in_grid.x;
@@ -275,6 +278,65 @@ _COL2IM_S2_SOURCE = """
 """
 
 
+@dataclass(frozen=True, slots=True)
+class _NetworkMetalKernels:
+    instnorm: MetalKernel
+    instnorm_res: MetalKernel
+    instnorm_statistics: MetalKernel
+    col2im: MetalKernel | None = None
+    im2col: MetalKernel | None = None
+
+
+@lru_cache(maxsize=8)
+def _network_kernels(mx: MlxRuntime, *, one_pass: bool) -> _NetworkMetalKernels:
+    prefix = "nhwc_instnorm_one_pass" if one_pass else "nhwc_instnorm"
+    col2im = (
+        mx.fast.metal_kernel(
+            name="col2im_s2_vec4",
+            input_names=["cols"],
+            output_names=["out"],
+            source=_COL2IM_S2_SOURCE,
+        )
+        if one_pass
+        else None
+    )
+    im2col = (
+        mx.fast.metal_kernel(
+            name="im2col_s2_vec4",
+            input_names=["inp"],
+            output_names=["out"],
+            source=_IM2COL_S2_SOURCE,
+        )
+        if one_pass
+        else None
+    )
+    return _NetworkMetalKernels(
+        instnorm=mx.fast.metal_kernel(
+            name=f"{prefix}_leaky_bias_vec4",
+            input_names=["inp", "bias"],
+            output_names=["out"],
+            source=_instnorm_source(one_pass=one_pass),
+            header=INSTNORM_LEAKY_HEADER,
+        ),
+        instnorm_res=mx.fast.metal_kernel(
+            name=f"{prefix}_leaky_bias_res_vec4",
+            input_names=["inp", "bias", "res"],
+            output_names=["out"],
+            source=_instnorm_source(with_residual=True, one_pass=one_pass),
+            header=INSTNORM_LEAKY_HEADER,
+        ),
+        instnorm_statistics=mx.fast.metal_kernel(
+            name=f"{prefix}_statistics_vec4",
+            input_names=["inp", "bias"],
+            output_names=["out"],
+            source=_instnorm_source(statistics_only=True, one_pass=one_pass),
+            header=INSTNORM_LEAKY_HEADER,
+        ),
+        col2im=col2im,
+        im2col=im2col,
+    )
+
+
 def _weakly_bound(method: Callable[[array], array]) -> Callable[[array], array]:
     """Return a function that calls ``method`` without owning its instance.
 
@@ -286,7 +348,8 @@ def _weakly_bound(method: Callable[[array], array]) -> Callable[[array], array]:
 
     def call(x: array) -> array:
         bound = weak()
-        assert bound is not None
+        if bound is None:
+            raise RuntimeError("MuscleMap network instance has been collected")
         return bound(x)
 
     return call
@@ -340,11 +403,7 @@ class MuscleMapUNet:
         self._winograd: WinogradConv | None = None
         self._winograd_filters: dict[str, array] = {}
         self._classifier: tuple[array, array] | None = None
-        self._instnorm_kernel: MetalKernel | None = None
-        self._instnorm_res_kernel: MetalKernel | None = None
-        self._instnorm_statistics_kernel: MetalKernel | None = None
-        self._col2im_kernel: MetalKernel | None = None
-        self._im2col_kernel: MetalKernel | None = None
+        self._kernels: _NetworkMetalKernels | None = None
         # The full-resolution output layer holds most of a call's memory, so the
         # network compiles as two stages and the first is evaluated before the
         # second is built. The operations and their order are those of one graph.
@@ -357,15 +416,11 @@ class MuscleMapUNet:
     def _prepare(self) -> None:
         if self._prepared:
             return
+        self._require_metal()
         filters: dict[str, array] = {}
         biases: dict[str, array] = {}
         deconv_mm_weights: dict[str, array] = {}
-        out_channels = int(self.spec.out_channels)
-        if not 1 <= out_channels <= _TOP_PADDED_CHANNELS:
-            raise ValueError(
-                f"Expected out_channels in [1, {_TOP_PADDED_CHANNELS}], got {out_channels}"
-            )
-        pad_extra = _TOP_PADDED_CHANNELS - out_channels
+        pad_extra = _TOP_PADDED_CHANNELS - int(self.spec.out_channels)
         for name, value in self.w.items():
             if name.endswith(".bias"):
                 bias = value
@@ -444,39 +499,7 @@ class MuscleMapUNet:
             )
         # ``fast-fp16`` reads each tensor once for its statistics; ``source-fp32`` keeps
         # the two-pass centered variance.
-        one_pass = self.precision == "fast-fp16"
-        prefix = "nhwc_instnorm_one_pass" if one_pass else "nhwc_instnorm"
-        self._instnorm_kernel = self.mx.fast.metal_kernel(
-            name=f"{prefix}_leaky_bias_vec4",
-            input_names=["inp", "bias"],
-            output_names=["out"],
-            source=_instnorm_source(one_pass=one_pass),
-        )
-        self._instnorm_res_kernel = self.mx.fast.metal_kernel(
-            name=f"{prefix}_leaky_bias_res_vec4",
-            input_names=["inp", "bias", "res"],
-            output_names=["out"],
-            source=_instnorm_source(with_residual=True, one_pass=one_pass),
-        )
-        self._instnorm_statistics_kernel = self.mx.fast.metal_kernel(
-            name=f"{prefix}_statistics_vec4",
-            input_names=["inp", "bias"],
-            output_names=["out"],
-            source=_instnorm_source(statistics_only=True, one_pass=one_pass),
-        )
-        if self.precision == "fast-fp16":
-            self._col2im_kernel = self.mx.fast.metal_kernel(
-                name="col2im_s2_vec4",
-                input_names=["cols"],
-                output_names=["out"],
-                source=_COL2IM_S2_SOURCE,
-            )
-            self._im2col_kernel = self.mx.fast.metal_kernel(
-                name="im2col_s2_vec4",
-                input_names=["inp"],
-                output_names=["out"],
-                source=_IM2COL_S2_SOURCE,
-            )
+        self._kernels = _network_kernels(self.mx, one_pass=self.precision == "fast-fp16")
         self.mx.eval(
             list(filters.values())
             + list(biases.values())
@@ -554,11 +577,13 @@ class MuscleMapUNet:
 
     def _strided_pair(self, x: array, name: str) -> tuple[array, array]:
         """Return the stride-2 ``unit0`` and ``residual`` convolutions of unit ``name``."""
-        assert self._im2col_kernel is not None
+        kernels = self._kernels
+        if kernels is None or kernels.im2col is None:
+            raise RuntimeError("MuscleMap stride-2 im2col Metal kernel is not prepared")
         batch, height, width, channels = (int(size) for size in x.shape)
         h_out, w_out = (height + 1) // 2, (width + 1) // 2
         c4 = channels // 4
-        patches = self._im2col_kernel(
+        patches = kernels.im2col(
             inputs=[x],
             template=[("T", x.dtype)],
             grid=(9 * c4, w_out, batch * h_out),
@@ -575,7 +600,8 @@ class MuscleMapUNet:
 
     def _deconv_raw(self, x: array, name: str) -> array:
         weight_name = f"{name}.weight"
-        if self._col2im_kernel is not None:
+        kernels = self._kernels
+        if kernels is not None and kernels.col2im is not None:
             w_mm = self._deconv_mm_weights[weight_name]
             n = int(x.shape[0])
             h_in = int(x.shape[1])
@@ -589,7 +615,7 @@ class MuscleMapUNet:
             c4 = c_out // 4
             tg_x = min(c4, 32)
             tg_y = 8 if w_out % 8 == 0 else (4 if w_out % 4 == 0 else 2)
-            return self._col2im_kernel(
+            return kernels.col2im(
                 inputs=[cols],
                 template=[("T", cols.dtype)],
                 grid=(c4, w_out, n * h_out),
@@ -619,12 +645,13 @@ class MuscleMapUNet:
         self, x: array, bias: array, *, residual: array | None = None
     ) -> array:
         channels = int(x.shape[3])
-        if channels >= 64 and channels % 4 == 0:
+        kernels = self._kernels
+        if channels >= 64 and channels % 4 == 0 and kernels is not None:
             c4 = channels // 4
             tg_x = 8 if channels <= 128 else 16
             grid_x = ((c4 + tg_x - 1) // tg_x) * tg_x
-            if residual is not None and self._instnorm_res_kernel is not None:
-                return self._instnorm_res_kernel(
+            if residual is not None:
+                return kernels.instnorm_res(
                     inputs=[x, bias, residual],
                     template=[("T", x.dtype)],
                     grid=(grid_x, 32, int(x.shape[0])),
@@ -632,26 +659,27 @@ class MuscleMapUNet:
                     output_shapes=[x.shape],
                     output_dtypes=[x.dtype],
                 )[0]
-            if residual is None and self._instnorm_kernel is not None:
-                return self._instnorm_kernel(
-                    inputs=[x, bias],
-                    template=[("T", x.dtype)],
-                    grid=(grid_x, 32, int(x.shape[0])),
-                    threadgroup=(tg_x, 32, 1),
-                    output_shapes=[x.shape],
-                    output_dtypes=[x.dtype],
-                )[0]
+            return kernels.instnorm(
+                inputs=[x, bias],
+                template=[("T", x.dtype)],
+                grid=(grid_x, 32, int(x.shape[0])),
+                threadgroup=(tg_x, 32, 1),
+                output_shapes=[x.shape],
+                output_dtypes=[x.dtype],
+            )[0]
         y = self._activate(self._norm(x + bias))
         return y + residual if residual is not None else y
 
     def _norm_statistics(self, x: array, bias: array) -> array:
         """Return the ``(N, C, 4)`` statistics the fused normalization of ``x`` would use."""
-        assert self._instnorm_statistics_kernel is not None
+        kernels = self._kernels
+        if kernels is None:
+            raise RuntimeError("MuscleMap InstanceNorm statistics kernel is not prepared")
         batch, _, _, channels = (int(size) for size in x.shape)
         c4 = channels // 4
         tg_x = 8 if channels <= 128 else 16
         grid_x = ((c4 + tg_x - 1) // tg_x) * tg_x
-        return self._instnorm_statistics_kernel(
+        return kernels.instnorm_statistics(
             inputs=[x, bias],
             template=[("T", x.dtype)],
             grid=(grid_x, 32, batch),
@@ -793,7 +821,6 @@ class MuscleMapUNet:
         return self.mx.concatenate([down, sub], axis=-1)
 
     def _validate_nhwc_input(self, x: array) -> None:
-        self._require_metal()
         if (
             x.ndim != 4
             or int(x.shape[3]) != 1
@@ -849,7 +876,8 @@ class MuscleMapUNet:
         a time.
         """
         self._prepare()
-        assert self._winograd is not None and self._classifier is not None
+        if self._winograd is None or self._classifier is None:
+            raise RuntimeError("MuscleMap classifier requires fast-fp16 preparation")
         prepared, bias = self._classifier
         height, width = int(blend.shape[0]), int(blend.shape[1])
         band_rows = 6 * max(1, _CLASSIFY_BAND_TILES // -(-width // 6))
@@ -873,7 +901,6 @@ class MuscleMapUNet:
             MissingDependencyError: Metal is unavailable or no longer the default device.
             ValueError: The input rank, channels, dtype or spatial divisibility is wrong.
         """
-        self._require_metal()
         if (
             x.ndim != 4
             or int(x.shape[1]) != 1

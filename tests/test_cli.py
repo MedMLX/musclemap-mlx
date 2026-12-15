@@ -35,6 +35,39 @@ def test_download_rejects_invalid_revision_before_network(
     assert caught.value.code == 2
 
 
+def test_download_exports_pinned_cache_via_medmlx_core_weights(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    (cache / "model.safetensors").write_bytes(b"weights")
+    pinned = "52bb2c3c4c5c0a9eb1e130cfa36b51d103ef0ab4"
+    (cache / ".medmlx-revision").write_text(pinned + "\n", encoding="utf-8")
+    dest = tmp_path / "exported"
+
+    def _fake_dir(_model_id: str) -> Path:
+        return cache
+
+    def _fake_rev(_model_id: str) -> str:
+        return pinned
+
+    monkeypatch.setattr("musclemap_mlx.cli.weights_dir", _fake_dir)
+    monkeypatch.setattr("musclemap_mlx.cli.pinned_revision", _fake_rev)
+    code = main(["download", "--model-dir", str(dest)])
+    assert code == 0
+    assert (dest / "model.safetensors").read_bytes() == b"weights"
+    assert (dest / ".medmlx-revision").read_text(encoding="utf-8").strip() == pinned
+    assert "exported" in capsys.readouterr().out
+
+
+def test_download_rejects_custom_repo(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code = main(["download", "--repo", "other/repo", "--model-dir", str(tmp_path)])
+    assert code == 1
+    assert "AssetNotReadyError" in capsys.readouterr().err
+
+
 def test_segment_missing_input_reports_one_line(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

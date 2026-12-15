@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import TYPE_CHECKING, cast
 
 import numpy as np
@@ -12,7 +13,7 @@ from medmlx_core.transforms import axis_codes, orient
 from medmlx_core.typing import MetalKernel, MlxRuntime
 from medmlx_core.volumes import Volume
 
-from musclemap_mlx.config import LEAKY_SLOPE, ModelSpec
+from musclemap_mlx.config import INSTNORM_LEAKY_HEADER, ModelSpec
 from musclemap_mlx.geometry import (
     Float32Array,
     Float64Array,
@@ -64,17 +65,18 @@ def _blend_source(*, accumulate: bool, features: bool) -> str:
     acc_pointer = "const device float4* acc4 = (const device float4*)acc;" if accumulate else ""
     value = "float4(p4[idx])"
     if features:
-        value = f"""select(v * {LEAKY_SLOPE}f, v, v >= 0.0f)"""
-    normalize = (
-        """const device float4* stat =
+        normalize = """const device float4* stat =
                 (const device float4*)statistics + ((size_t)b * C_pad + (size_t)c4 * 4);
-            float4 v = ((float4(p4[idx]) + float4(stat[0].x, stat[1].x, stat[2].x, stat[3].x))
-                - float4(stat[0].y, stat[1].y, stat[2].y, stat[3].y))
-                - float4(stat[0].z, stat[1].z, stat[2].z, stat[3].z);
-            v *= float4(stat[0].w, stat[1].w, stat[2].w, stat[3].w);"""
-        if features
-        else ""
-    )
+            float4 v = medmlx_instnorm_leaky4(
+                float4(p4[idx]),
+                float4(stat[0].x, stat[1].x, stat[2].x, stat[3].x),
+                float4(stat[0].y, stat[1].y, stat[2].y, stat[3].y),
+                float4(stat[0].z, stat[1].z, stat[2].z, stat[3].z),
+                float4(stat[0].w, stat[1].w, stat[2].w, stat[3].w)
+            );"""
+        value = "v"
+    else:
+        normalize = ""
     return f"""
     uint c4 = thread_position_in_grid.x;
     uint x = thread_position_in_grid.y;
@@ -182,15 +184,9 @@ class _MetalKernels:
     bilinear_argmax: MetalKernel
 
 
-_KERNEL_CACHE: dict[int, _MetalKernels] = {}
-
-
+@lru_cache(maxsize=4)
 def _kernels(mx: MlxRuntime) -> _MetalKernels:
-    key = id(mx)
-    cached = _KERNEL_CACHE.get(key)
-    if cached is not None:
-        return cached
-    created = _MetalKernels(
+    return _MetalKernels(
         extract=mx.fast.metal_kernel(
             name="nhwc_extract_batch",
             input_names=["vol", "coords"],
@@ -214,12 +210,14 @@ def _kernels(mx: MlxRuntime) -> _MetalKernels:
             input_names=["patches", "statistics", "weights", "coords", "counts"],
             output_names=["out"],
             source=_blend_source(accumulate=False, features=True),
+            header=INSTNORM_LEAKY_HEADER,
         ),
         blend_features_add=mx.fast.metal_kernel(
             name="nhwc_blend_features_add_vec4",
             input_names=["acc", "patches", "statistics", "weights", "coords"],
             output_names=["out"],
             source=_blend_source(accumulate=True, features=True),
+            header=INSTNORM_LEAKY_HEADER,
         ),
         bilinear_argmax=mx.fast.metal_kernel(
             name="nhwc_bilinear_argmax_vec4",
@@ -230,8 +228,6 @@ def _kernels(mx: MlxRuntime) -> _MetalKernels:
             source=_BILINEAR_ARGMAX_SOURCE,
         ),
     )
-    _KERNEL_CACHE[key] = created
-    return created
 
 
 def infer_volume(
@@ -253,7 +249,7 @@ def infer_volume(
 
     Args:
         data: Float32 volume with the reader's storage axes ``(H, W, D)``.
-        affine: Reader-grid 4x4 voxel-to-world affine in millimetres.
+        affine: Reader-grid 4x4 voxel-to-world affine in millimeters.
         spec: Validated publisher model settings.
         network: Native MLX graph loaded from the converted checkpoint.
         chunk_size: Positive number of axial slices per independent pipeline
@@ -290,11 +286,6 @@ def infer_volume(
         labels = _infer_prepared(prepared, spec, network, overlap)
         return keep_largest_components(labels, inplace=True), effective, False
 
-    def load_chunk(start: int, end: int) -> tuple[Float32Array, Float64Array]:
-        assert source_volume is not None
-        chunk = read_chunk(source_volume, start, end)
-        return chunk.data, chunk.affine
-
     full = np.zeros(data.shape, dtype=np.int16)
     ranges = [(start, min(start + effective, depth)) for start in range(0, depth, effective)]
     # Prefetch only host NIfTI chunk reads in the worker thread; Metal preprocess() stays on main.
@@ -308,6 +299,12 @@ def infer_volume(
                 )
             full[..., start:end] = labels
     else:
+        volume = source_volume
+
+        def load_chunk(start: int, end: int) -> tuple[Float32Array, Float64Array]:
+            chunk = read_chunk(volume, start, end)
+            return chunk.data, chunk.affine
+
         with ThreadPoolExecutor(max_workers=1) as executor:
             pending: Future[tuple[Float32Array, Float64Array]] = executor.submit(
                 load_chunk, *ranges[0]
@@ -386,54 +383,42 @@ def _infer_prepared(
             mx.eval(x0_mx, x1_mx, wx_mx, y0_mx, y1_mx, wy_mx, class_mx, bounds_mx)
             oriented_labels = np.zeros(geometry.oriented_shape, dtype=np.int16)
             oblique_logits: Float32Array | None = None
+            inv2d_gx = ((inv2d.oriented_w + 15) // 16) * 16
+            inv2d_gy = ((inv2d.oriented_h + 15) // 16) * 16
+            inv2d_shape = (inv2d.oriented_h, inv2d.oriented_w)
+            inv2d_crop_d0 = inv2d.crop_start_d
+            inv2d_inputs = (x0_mx, x1_mx, wx_mx, y0_mx, y1_mx, wy_mx, class_mx, bounds_mx)
+
+            def slice_result_mx(acc: array, slice_counts: array) -> array:
+                return kernels.bilinear_argmax(
+                    inputs=[acc, slice_counts, *inv2d_inputs],
+                    template=[("T", acc.dtype)],
+                    grid=(inv2d_gx, inv2d_gy, 1),
+                    threadgroup=(16, 16, 1),
+                    output_shapes=[inv2d_shape],
+                    output_dtypes=[mx.uint16],
+                )[0]
+
+            def commit_slice(slice_idx: int, out_mx: array) -> None:
+                oriented_labels[:, :, inv2d_crop_d0 + slice_idx] = np.asarray(
+                    out_mx, dtype=np.int16
+                )
         else:
-            x0_mx = x1_mx = wx_mx = y0_mx = y1_mx = wy_mx = class_mx = bounds_mx = None
             oriented_labels = None
             # Write each completed slice into the inverse resampler's input grid.
             # Keeping the padded crop as well would duplicate all 114 channels.
             oblique_logits = np.zeros((channels, *geometry.spaced_shape), dtype=np.float32)
+            crop_h0, crop_w0, crop_d0 = geometry.crop_start
+            crop_h, crop_w, _ = geometry.crop_shape
 
-        def slice_result_mx(acc: array, slice_counts: array) -> array:
-            if inv2d is not None:
-                assert (
-                    x0_mx is not None
-                    and x1_mx is not None
-                    and wx_mx is not None
-                    and y0_mx is not None
-                    and y1_mx is not None
-                    and wy_mx is not None
-                    and class_mx is not None
-                    and bounds_mx is not None
-                )
-                gx = ((inv2d.oriented_w + 15) // 16) * 16
-                gy = ((inv2d.oriented_h + 15) // 16) * 16
-                return kernels.bilinear_argmax(
-                    inputs=[
-                        acc, slice_counts, x0_mx, x1_mx, wx_mx, y0_mx, y1_mx, wy_mx,
-                        class_mx, bounds_mx,
-                    ],
-                    template=[("T", acc.dtype)],
-                    grid=(gx, gy, 1),
-                    threadgroup=(16, 16, 1),
-                    output_shapes=[(inv2d.oriented_h, inv2d.oriented_w)],
-                    output_dtypes=[mx.uint16],
-                )[0]
-            normed = (acc[:, :, :channels] / slice_counts[:, :, None]).astype(mx.float32)
-            return mx.transpose(normed, (2, 0, 1))
+            def slice_result_mx(acc: array, slice_counts: array) -> array:
+                normed = (acc[:, :, :channels] / slice_counts[:, :, None]).astype(mx.float32)
+                return mx.transpose(normed, (2, 0, 1))
 
-        def commit_slice(slice_idx: int, out_mx: array) -> None:
-            if inv2d is not None:
-                assert oriented_labels is not None
-                oriented_labels[:, :, inv2d.crop_start_d + slice_idx] = np.asarray(
-                    out_mx, dtype=np.int16
-                )
-            else:
-                assert oblique_logits is not None
-                h, w, d = geometry.crop_start
-                height, width, _ = geometry.crop_shape
-                oblique_logits[:, h : h + height, w : w + width, d + slice_idx] = np.asarray(
-                    out_mx, dtype=np.float32
-                )[:, :height, :width]
+            def commit_slice(slice_idx: int, out_mx: array) -> None:
+                oblique_logits[
+                    :, crop_h0 : crop_h0 + crop_h, crop_w0 : crop_w0 + crop_w, crop_d0 + slice_idx
+                ] = np.asarray(out_mx, dtype=np.float32)[:, :crop_h, :crop_w]
 
         if len(windows) == 1 and h_pad == SLICE_ROI and w_pad == SLICE_ROI:
             ones_counts = mx.ones((SLICE_ROI, SLICE_ROI), dtype=mx.float32)
@@ -468,6 +453,9 @@ def _infer_prepared(
                 [[d, ys.start, xs.start] for d in range(depth) for ys, xs in windows],
                 dtype=np.int32,
             )
+            all_coords_3d_mx = mx.array(all_coords, dtype=mx.int32)
+            all_coords_2d_mx = mx.array(np.ascontiguousarray(all_coords[:, 1:3]), dtype=mx.int32)
+            mx.eval(all_coords_3d_mx, all_coords_2d_mx)
             remaining = [len(windows)] * depth
             unit_counts = mx.ones((h_pad, w_pad), dtype=mx.float32)
             active_acc: dict[int, array] = {}
@@ -480,9 +468,10 @@ def _infer_prepared(
                 only from here, so they are released once the blends are evaluated,
                 before the next network call.
                 """
-                batch_np = all_coords[batch_start : batch_start + SW_BATCH_SIZE]
-                batch_len = int(batch_np.shape[0])
-                coords_3d = mx.array(batch_np, dtype=mx.int32)
+                batch_end = min(batch_start + SW_BATCH_SIZE, int(all_coords.shape[0]))
+                batch_np = all_coords[batch_start:batch_end]
+                batch_len = batch_end - batch_start
+                coords_3d = all_coords_3d_mx[batch_start:batch_end]
                 patches = kernels.extract(
                     inputs=[dev_chunk, coords_3d],
                     grid=(SLICE_ROI, SLICE_ROI, batch_len),
@@ -504,7 +493,7 @@ def _infer_prepared(
                     run_end = run_start + 1
                     while run_end < batch_len and int(batch_np[run_end, 0]) == slice_idx:
                         run_end += 1
-                    sub_coords = mx.array(batch_np[run_start:run_end, 1:3], dtype=mx.int32)
+                    sub_coords = all_coords_2d_mx[batch_start + run_start : batch_start + run_end]
                     window_inputs = [preds[run_start:run_end], weights_mx, sub_coords]
                     if statistics is None:
                         blend_init, blend_add = kernels.blend_init, kernels.blend_add
@@ -574,7 +563,8 @@ def _infer_prepared(
         )
         labels = np.ascontiguousarray(original[0], dtype=np.int16)
     else:
-        assert oblique_logits is not None
+        if oblique_logits is None:
+            raise RuntimeError("MuscleMap oblique logits buffer was not initialized")
         from medmlx_core.metal_resample import sample_volume
         from medmlx_core.transforms import channel_argmax, resample_plan
 

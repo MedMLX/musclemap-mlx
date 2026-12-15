@@ -1,8 +1,8 @@
-"""Perfkit parity and benchmark entry points for the MuscleMap port.
+"""Parity and benchmark entry points for the MuscleMap port.
 
-These functions are maintainer tools, not package API. Point Perfkit at this
-module with ``PYTHONPATH=scripts`` and the project interpreter. Recorded MONAI
-1.3.2 outputs come from ``scripts/make_reference_fixtures.py``.
+These functions are maintainer tools, not package API. Point benchmark harnesses
+at this module with ``PYTHONPATH=scripts`` and the project interpreter. Recorded
+MONAI 1.3.2 outputs come from ``scripts/make_reference_fixtures.py``.
 """
 
 from __future__ import annotations
@@ -12,15 +12,18 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
+import numpy.typing as npt
+from medmlx_core.runtime import import_mlx
 from medmlx_core.transforms import axis_codes, orient, spatial_resample
 
 from musclemap_mlx.config import default_spec
 from musclemap_mlx.geometry import preprocess
+from musclemap_mlx.network import MuscleMapUNet
 
 if TYPE_CHECKING:
     from mlx.core import array
 
-_NETWORK = None
+_NETWORK: list[MuscleMapUNet] = []
 
 
 def reference_dir() -> Path:
@@ -37,14 +40,13 @@ def weights_dir() -> Path:
     return Path(value).expanduser().absolute()
 
 
-def _network():
-    global _NETWORK
-    if _NETWORK is None:
+def _network() -> MuscleMapUNet:
+    if not _NETWORK:
         from musclemap_mlx.config import CONVERTED_NAME
         from musclemap_mlx.weights import load_network
 
-        _NETWORK = load_network(weights_dir() / CONVERTED_NAME, default_spec())
-    return _NETWORK
+        _NETWORK.append(load_network(weights_dir() / CONVERTED_NAME, default_spec()))
+    return _NETWORK[0]
 
 
 def preprocess_candidate(input_array: np.ndarray) -> np.ndarray:
@@ -84,13 +86,13 @@ def inverse_reference(padded_logits: np.ndarray) -> np.ndarray:
         return fixture["inverted_logits"]
 
 
-def network_candidate(input_array: np.ndarray) -> np.ndarray:
-    import mlx.core as mx
+def network_candidate(input_array: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
+    mx = import_mlx()
 
     network = _network()
-    result = network(mx.array(input_array))
+    result = network(mx.array(input_array, dtype=mx.float32))
     mx.eval(result)
-    return np.asarray(result)
+    return np.asarray(result, dtype=np.float32)
 
 
 def network_reference(input_array: np.ndarray) -> np.ndarray:

@@ -76,7 +76,7 @@ geometry. CPU reduction rounding is reported separately.
 
 ## Results
 
-Qualification on 2026-11-13 used Python 3.13, MLX 0.32.4 and float32 on an Apple
+Native qualification used Python 3.13, MLX 0.32.4 and float32 on an Apple
 Silicon Mac. The independent reference used Python 3.11,
 PyTorch 2.4.1, MONAI 1.3.2, NumPy 1.24.4, NiBabel 5.2.1 and SciPy 1.11.4,
 with one CPU thread. Reference execution completed both on the Mac and on a
@@ -96,8 +96,7 @@ CT preprocessing differed by at most 4.77e-7 from the reference after float32
 normalization; MRI preprocessing matched exactly. Reference reader pixels were
 checked independently with pinned NiBabel. The complete public package runner
 also produced the exact reference masks in `source-fp32`. In the default
-`fast-fp16`, measured on 2026-12-09 with MLX 0.32.5, its masks differed from the
-reference in 17 of 369,660 CT voxels and 10 of 212,940 MRI voxels, with lowest
+`fast-fp16` with MLX 0.32.5 differed from the reference masks in 17 of 369,660 CT voxels and 10 of 212,940 MRI voxels, with lowest
 per-label Dice of 0.9976 and 0.9984. These measurements establish parity on two
 compact examples, without measuring manual-label accuracy or every one of the
 113 anatomical structures.
@@ -112,7 +111,7 @@ concurrently;
 SciPy retains double-precision interpolation arithmetic. Window batch size,
 overlap, chunking, normalization and label order are preserved.
 
-Measurements on 2026-11-14 used an Apple M5 Max with 128 GB memory, macOS 27.2,
+Measurements used an Apple M5 Max with 128 GB memory, macOS 27.2,
 Python 3.13.17, MLX 0.32.4, SciPy 1.18.1 and full float32 products. The baseline
 was the inference code at `d1f5538`. Each of six alternating process pairs ran
 one cold and one warmed segmentation of the complete compact images above,
@@ -138,8 +137,8 @@ and scheduling comparison also preserved all 24,980,592 blended logits in a
 two-slice CT workload bit for bit.
 
 Chunked runs then prepare the next chunk (source-header round trip and
-preprocessing) on one worker thread while the current chunk runs on Metal. On
-2026-11-15, with the same setup and twelve alternating pairs against `7a5169f`,
+preprocessing) on one worker thread while the current chunk runs on Metal. With
+the same setup and twelve alternating pairs against `7a5169f`,
 warm CT time fell from 5.79 s to 5.50 s (paired 96% ratio interval
 0.914–0.956); MRI fell from 2.37 s to 2.26 s (0.938–0.996). Masks were
 identical and peak process footprint was unchanged. A window ran in about 6.9 ms. The subsequent fused Metal pipeline adopted
@@ -151,8 +150,8 @@ The largest-component filter labels each anatomical ID inside that ID's
 bounding box (`scipy.ndimage.find_objects`) instead of scanning the whole volume
 once per ID. Raster order inside a box is the order of the full volume, so the
 component numbering, the tie between equal-sized components and the returned
-mask are unchanged. On 2026-11-18, one host run each on the M5 Max over a
-543x543x128 crop of a 57-label TotalSegmentator map of the autoPET-III CT took
+mask are unchanged. On the M5 Max, one host run over a 543x543x128 crop of a
+57-label TotalSegmentator map of the autoPET-III CT took
 8.15 s before and 0.23 s after. The masks matched voxel for voxel there, after
 merging the labels into 15 IDs with many components each, and with negative IDs.
 
@@ -169,7 +168,7 @@ the normalization as it reads its input and again as it adds the residual.
 Network logits are bit-identical to the previous path in both precision modes
 (276,430,848 values from 37 windows).
 
-On 2026-12-09, with MLX 0.32.5 on the M5 Max and default settings, runs
+With MLX 0.32.5 on the M5 Max and default settings, runs
 alternated in fresh processes with the code at `642f6c5`. Masks matched voxel
 for voxel in every case, and both compact examples above still matched the
 MONAI reference exactly.
@@ -218,7 +217,7 @@ intervals).
 The README's peak MLX memory is `details.peak_memory_bytes` (`mx.get_peak_memory()`
 after `mx.reset_peak_memory()`) from a run with default settings (eight-slice
 chunks, 90% overlap) on the 16 middle slices of the 543x543x567 autoPET-III
-whole-body CT resampled to 1.5 mm, measured on 2026-12-09 with MLX 0.32.5 on an
+whole-body CT resampled to 1.5 mm, measured with MLX 0.32.5 on an
 Apple M5 Max: 2.4 GB for `fast-fp16` and 4.4 GB for `source-fp32`. Each
 eight-slice chunk runs on its own, so the crop's peak is the whole volume's: at
 75% overlap, the crop and the full 567 slices both peaked at 4.8 GB.

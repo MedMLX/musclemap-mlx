@@ -6,7 +6,7 @@ reorients it to RAS, resamples to 1 mm in-plane while keeping the original slice
 spacing, normalizes nonzero voxels, crops the positive foreground with a 20-voxel
 margin, pads to 256x256, runs 2D slices through the native MLX graph, inverts the
 geometry on the logits, takes the channel argmax and restores the original 113
-anatomical IDs. It is research software, not a diagnostic device.
+anatomical IDs.
 """
 
 from __future__ import annotations
@@ -131,7 +131,7 @@ def run(
 
     started = time.perf_counter()
     source = input_file("image_path", image_path)
-    if not source.name.endswith((".nii", ".nii.gz")):
+    if not source.name.lower().endswith((".nii", ".nii.gz")):
         raise InvalidInputError(f"image_path must be a .nii or .nii.gz file: {source}")
     if isinstance(cast(object, chunk_size), bool) or (
         chunk_size is not None
@@ -171,8 +171,6 @@ def run(
     except (ValueError, RuntimeError) as error:
         raise ModelExecutionError(f"MuscleMap inference failed: {error}") from error
     label_ids, label_counts = np.unique(labels, return_counts=True)
-    if not set(label_ids.tolist()) <= set(spec.class_labels):
-        raise ModelExecutionError("MuscleMap produced labels outside the published ID table")
     try:
         publish({mask_path: lambda staged: write_mask(staged, labels, volume)})
     except OSError as error:

@@ -4,9 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import assets
 import pytest
-
-from musclemap_mlx import assets
 
 
 def _records(folder: Path, payloads: dict[str, bytes], monkeypatch: pytest.MonkeyPatch) -> None:

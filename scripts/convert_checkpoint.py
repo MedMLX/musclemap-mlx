@@ -21,13 +21,14 @@ import json
 import shutil
 from importlib.metadata import version
 from pathlib import Path
-from typing import cast
+from typing import Protocol, cast
 
 import numpy as np
+import numpy.typing as npt
+import safetensors.numpy as st_np
 import torch
-from safetensors.numpy import load_file, save_file
+from assets import verify_assets
 
-from musclemap_mlx.assets import verify_assets
 from musclemap_mlx.config import (
     CONFIG_NAME,
     UPSTREAM_REVISION,
@@ -35,7 +36,23 @@ from musclemap_mlx.config import (
     load_model_config,
 )
 
-CONVERTER = f"musclemap-mlx {version("musclemap-mlx")}"
+CONVERTER = f"musclemap-mlx {version('musclemap-mlx')}"
+
+
+class _SafetensorsNumpy(Protocol):
+    def load_file(
+        self, filename: str | Path, *, backend: str = "mmap"
+    ) -> dict[str, npt.NDArray[np.float32]]: ...
+
+    def save_file(
+        self,
+        tensor_dict: dict[str, npt.NDArray[np.float32]],
+        filename: str | Path,
+        metadata: dict[str, str] | None = None,
+    ) -> None: ...
+
+
+_st = cast(_SafetensorsNumpy, st_np)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -57,9 +74,10 @@ def main(argv: list[str] | None = None) -> int:
     verify_assets(assets_dir)
     spec = load_model_config(config)
     inventory = expected_parameters(spec)
-    payload = torch.load(checkpoint, map_location="cpu", weights_only=True)
-    if not isinstance(payload, dict):
+    payload_raw = cast(object, torch.load(checkpoint, map_location="cpu", weights_only=True))
+    if not isinstance(payload_raw, dict):
         raise ValueError(f"{checkpoint.name} is not a state-dictionary mapping")
+    payload = cast(dict[object, object], payload_raw)
     arrays = _extract(payload, inventory.shapes)
     output.parent.mkdir(parents=True, exist_ok=True)
     metadata = {
@@ -68,8 +86,8 @@ def main(argv: list[str] | None = None) -> int:
         "upstream_revision": UPSTREAM_REVISION,
         "converter": CONVERTER,
     }
-    save_file(arrays, output, metadata=metadata)
-    reloaded = load_file(output)
+    _st.save_file(arrays, output, metadata=metadata)
+    reloaded = _st.load_file(output)
     if set(reloaded) != set(arrays):
         raise ValueError("written safetensors inventory differs from the source")
     for name, value in arrays.items():
@@ -97,9 +115,9 @@ def main(argv: list[str] | None = None) -> int:
         },
     }
     (output.parent / "conversion.json").write_text(
-        json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        json.dumps(record, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8"
     )
-    print(json.dumps(record, indent=2, sort_keys=True))
+    print(json.dumps(record, indent=2, sort_keys=True, allow_nan=False))
     return 0
 
 
@@ -113,7 +131,7 @@ def _extract(
         raise ValueError(f"checkpoint inventory differs: missing={missing[:4]} extra={extra[:4]}")
     arrays: dict[str, np.ndarray[tuple[int, ...], np.dtype[np.float32]]] = {}
     for name, shape in expected.items():
-        value = cast(object, payload[name])
+        value = payload[name]
         if not isinstance(value, torch.Tensor):
             raise ValueError(f"checkpoint entry {name} is not a tensor")
         if tuple(value.shape) != shape:
