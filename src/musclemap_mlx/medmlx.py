@@ -49,6 +49,7 @@ if TYPE_CHECKING:
     from medmlx_core.typing import MlxRuntime
     from medmlx_core.volumes import Volume
 
+    from musclemap_mlx.geometry import Int16Array
     from musclemap_mlx.network import MuscleMapUNet, Precision
 
 _SPEC = default_spec()
@@ -63,7 +64,7 @@ MODEL: ModelDeclaration = {
         {"images": {"image_path": {"modality": "CT"}}},
     ],
     "summary": (
-        "Segment 113 whole-body muscle and bone structures in MRI or CT with the "
+        "Segment 113 skeletal muscle and bone structures in whole-body MRI or CT with the "
         "contrast-agnostic MuscleMap v1.4 2D MONAI UNet."
     ),
     "peak_memory_gb": 2.4,
@@ -286,6 +287,20 @@ def _load_network(weights: Path, spec: ModelSpec, precision: Precision) -> Muscl
         raise ModelExecutionError(f"MuscleMap inference failed: {error}") from error
 
 
+def _voxel_counts(labels: Int16Array) -> dict[str, int]:
+    """Count foreground IDs without converting an entire mask to platform integers."""
+    import numpy as np
+
+    counts = np.zeros(max(_SPEC.class_labels) + 1, dtype=np.int64)
+    flat = labels.ravel(order="K")
+    # Ignore the dominant background bin and bound the intp conversion.
+    block = 1 << 19
+    for start in range(0, flat.size, block):
+        part = flat[start:start + block]
+        counts += np.bincount(part[part != 0], minlength=counts.size)
+    return {str(i): int(n) for i, n in enumerate(counts) if i and n}
+
+
 def _segment(
     network: MuscleMapUNet,
     mx: MlxRuntime,
@@ -300,7 +315,6 @@ def _segment(
     started: float,
 ) -> dict[str, object]:
     """Infer one volume, then write and describe its mask."""
-    import numpy as np
     from medmlx_core.files import publish
     from medmlx_core.transforms import axis_codes
 
@@ -317,18 +331,13 @@ def _segment(
             overlap_percent=overlap_percent,
             source_volume=volume,
         )
+        counts = _voxel_counts(labels)
     except (ValueError, RuntimeError) as error:
         raise ModelExecutionError(f"MuscleMap inference failed: {error}") from error
-    label_ids, label_counts = np.unique(labels, return_counts=True)
     try:
         publish({mask_path: lambda staged: write_mask(staged, labels, volume)})
     except OSError as error:
         raise ModelExecutionError(f"Could not write MuscleMap mask: {error}") from error
-    counts = {
-        str(int(value)): int(count)
-        for value, count in zip(label_ids, label_counts, strict=True)
-        if int(value) != 0
-    }
     return {
         "outputs": {"mask": mask_path.resolve().as_posix()},
         "artifacts": {
