@@ -11,12 +11,14 @@ anatomical IDs.
 
 from __future__ import annotations
 
+import math
 import os
 import time
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 
-from medmlx_core.declarations import ModelDeclaration
+from medmlx_core.declarations import EstimateImage, ModelDeclaration
 from medmlx_core.errors import (
     AssetNotReadyError,
     InvalidInputError,
@@ -58,6 +60,8 @@ MODEL: ModelDeclaration = {
     "label": "MuscleMap v1.4 whole-body",
     "task": "segmentation",
     "run": "musclemap_mlx.medmlx:run",
+    "validate_arguments": "musclemap_mlx.medmlx:validate_arguments",
+    "estimate_peak_bytes": "musclemap_mlx.medmlx:estimate_peak_bytes",
     "cohort": "musclemap_mlx.medmlx:load_model",
     "input_requirements": [
         {"images": {"image_path": {"modality": "MRI"}}},
@@ -75,6 +79,54 @@ MODEL: ModelDeclaration = {
         "output_dir": "musclemap_out",
     },
 }
+
+
+def _check_chunking(chunk_size: int | None, overlap_percent: int) -> None:
+    if isinstance(cast(object, chunk_size), bool) or (
+        chunk_size is not None
+        and (not isinstance(cast(object, chunk_size), int) or chunk_size < 1)
+    ):
+        raise InvalidInputError("chunk_size must be a positive integer or omitted")
+    if isinstance(cast(object, overlap_percent), bool) or not isinstance(
+        cast(object, overlap_percent), int
+    ):
+        raise InvalidInputError("overlap_percent must be an integer in [0, 99]")
+    if not 0 <= overlap_percent < 100:
+        raise InvalidInputError("overlap_percent must be in [0, 99]")
+
+
+def estimate_peak_bytes(
+    *, arguments: Mapping[str, object], images: Sequence[EstimateImage],
+    device: Mapping[str, object],
+) -> int | None:
+    """Budget the active chunk on the 1 mm in-plane grid, retaining source depth."""
+    if len(images) != 1 or arguments.get("weights_path") is not None:
+        return None
+    shape, spacing = images[0]["shape"], images[0]["spacing_mm"]
+    if len(shape) != 3 or not spacing or len(spacing) != 3:
+        return None
+    extent = [n * mm for n, mm in zip(shape, spacing, strict=True)]
+    if not all(math.isfinite(x) and 0 < x < 2**31 for x in extent):
+        return None
+    chunk = arguments.get("chunk_size")
+    if chunk is None:
+        chunk = 8
+    if type(chunk) is not int or chunk < 1:
+        return None
+    x, y = (max(256, math.ceil(n)) for n in extent[:2])
+    # The measured eight-slice run uses a 543 x 543 x 567 CT at 1.5 mm.
+    # Allow for 114 output channels in larger chunks before foreground cropping.
+    extra = max(0, x * y * min(chunk, shape[2]) - 815 * 815 * 8)
+    baseline = 4_400_000_000 if arguments.get("precision") == "source-fp32" else 2_400_000_000
+    return baseline + 4 * 114 * extra
+
+
+def validate_arguments(
+    *, chunk_size: int | None, overlap_percent: int, precision: str, **_: object,
+) -> None:
+    """Validate axial chunking and arithmetic before reading the volume."""
+    _check_chunking(chunk_size, overlap_percent)
+    _check_precision(precision)
 
 
 def run(
@@ -248,17 +300,7 @@ def _source(
     source = input_file("image_path", image_path)
     if not source.name.lower().endswith((".nii", ".nii.gz")):
         raise InvalidInputError(f"image_path must be a .nii or .nii.gz file: {source}")
-    if isinstance(cast(object, chunk_size), bool) or (
-        chunk_size is not None
-        and (not isinstance(cast(object, chunk_size), int) or chunk_size < 1)
-    ):
-        raise InvalidInputError("chunk_size must be a positive integer or omitted")
-    if isinstance(cast(object, overlap_percent), bool) or not isinstance(
-        cast(object, overlap_percent), int
-    ):
-        raise InvalidInputError("overlap_percent must be an integer in [0, 99]")
-    if not 0 <= overlap_percent < 100:
-        raise InvalidInputError("overlap_percent must be in [0, 99]")
+    _check_chunking(chunk_size, overlap_percent)
     return source
 
 
