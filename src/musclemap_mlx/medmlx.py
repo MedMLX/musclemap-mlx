@@ -18,7 +18,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 
-from medmlx_core.declarations import EstimateImage, ModelDeclaration
+from medmlx_core.declarations import EstimateImage, ModelDeclaration, physical_extent_mm
 from medmlx_core.errors import (
     AssetNotReadyError,
     InvalidInputError,
@@ -102,11 +102,9 @@ def estimate_peak_bytes(
     """Budget the active chunk on the 1 mm in-plane grid, retaining source depth."""
     if len(images) != 1 or arguments.get("weights_path") is not None:
         return None
-    shape, spacing = images[0]["shape"], images[0]["spacing_mm"]
-    if len(shape) != 3 or not spacing or len(spacing) != 3:
-        return None
-    extent = [n * mm for n, mm in zip(shape, spacing, strict=True)]
-    if not all(math.isfinite(x) and 0 < x < 2**31 for x in extent):
+    shape = images[0]["shape"]
+    extent = physical_extent_mm(images[0])
+    if extent is None:
         return None
     chunk = arguments.get("chunk_size")
     if chunk is None:
