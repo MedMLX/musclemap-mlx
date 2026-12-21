@@ -16,7 +16,7 @@ Segment 113 muscles and bones in whole-body MRI or CT scans with MuscleMap v1.4.
 
 <sub>Whole-body CT from [autoPET-III-Lite](https://huggingface.co/datasets/YongchengYAO/autoPET-III-Lite) ([CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/)), resampled to 1.5 mm and segmented with default settings. Surfaces and contours are smoothed for display.</sub>
 
-[Model guide](https://medmlx.org/models/musclemap-mlx/) · [Weights](https://huggingface.co/MedMLX/musclemap-mlx) · [Original model](https://github.com/MuscleMap/MuscleMap)
+[Model guide](https://medmlx.org/models/musclemap-mlx/) · [Get started with MedMLX](https://medmlx.org/get-started/) · [Weights](https://huggingface.co/MedMLX/musclemap-mlx) · [Original model](https://github.com/MuscleMap/MuscleMap)
 
 </div>
 
