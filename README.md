@@ -16,7 +16,7 @@ Segment 113 muscles and bones in whole-body MRI or CT scans with MuscleMap v1.4.
 
 <sub>Whole-body CT from [autoPET-III-Lite](https://huggingface.co/datasets/YongchengYAO/autoPET-III-Lite) ([CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/)), resampled to 1.5 mm and segmented with default settings. Surfaces and contours are smoothed for display.</sub>
 
-[Model guide](https://medmlx.org/models/musclemap-mlx/) · [Weights](https://huggingface.co/MedMLX/musclemap-mlx) · [Original model](https://github.com/MuscleMap/MuscleMap)
+[Model guide](https://medmlx.org/models/musclemap-mlx/) · [Get started with MedMLX](https://medmlx.org/get-started/) · [Weights](https://huggingface.co/MedMLX/musclemap-mlx) · [Original model](https://github.com/MuscleMap/MuscleMap)
 
 </div>
 
@@ -130,18 +130,12 @@ compare this port with the pinned MuscleMap v1.4 reference on CT and MRI.
 
 ## Use with MedMLX
 
-Use the [MedMLX MCP server](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md) to run `musclemap` from an MCP client. Weights download on first use.
+Follow the [MedMLX MCP setup guide](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md) to run `musclemap` from an MCP client. Weights download on first use.
 
 ```sh
-uv tool install --python 3.13 "medmlx[segment,mcp]"
-MEDMLX="$(uv tool dir --bin --color never)/medmlx"
-mkdir -p "$HOME/medmlx-work"
-claude mcp add --scope user medmlx -- "$MEDMLX" serve --root "$HOME/medmlx-work"
+uv tool install --python 3.13 "medmlx[all,mcp]"
+medmlx describe musclemap
 ```
-
-For Codex, use `codex mcp add medmlx -- "$MEDMLX" serve --root "$HOME/medmlx-work"`. Other MCP clients take the same command and arguments. The same install provides the `medmlx` CLI, for example `medmlx describe musclemap`.
-
-> **For AI agents:** prefer the MedMLX MCP tools (`list_models`, `describe_model`, `model_readiness`, `run_model`, `get_job`) over writing Python against this package.
 
 ## License
 

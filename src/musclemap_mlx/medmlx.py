@@ -11,12 +11,14 @@ anatomical IDs.
 
 from __future__ import annotations
 
+import math
 import os
 import time
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 
-from medmlx_core.declarations import ModelDeclaration
+from medmlx_core.declarations import EstimateImage, ModelDeclaration, physical_extent_mm
 from medmlx_core.errors import (
     AssetNotReadyError,
     InvalidInputError,
@@ -49,6 +51,7 @@ if TYPE_CHECKING:
     from medmlx_core.typing import MlxRuntime
     from medmlx_core.volumes import Volume
 
+    from musclemap_mlx.geometry import Int16Array
     from musclemap_mlx.network import MuscleMapUNet, Precision
 
 _SPEC = default_spec()
@@ -57,13 +60,15 @@ MODEL: ModelDeclaration = {
     "label": "MuscleMap v1.4 whole-body",
     "task": "segmentation",
     "run": "musclemap_mlx.medmlx:run",
+    "validate_arguments": "musclemap_mlx.medmlx:validate_arguments",
+    "estimate_peak_bytes": "musclemap_mlx.medmlx:estimate_peak_bytes",
     "cohort": "musclemap_mlx.medmlx:load_model",
     "input_requirements": [
         {"images": {"image_path": {"modality": "MRI"}}},
         {"images": {"image_path": {"modality": "CT"}}},
     ],
     "summary": (
-        "Segment 113 whole-body muscle and bone structures in MRI or CT with the "
+        "Segment 113 skeletal muscle and bone structures in whole-body MRI or CT with the "
         "contrast-agnostic MuscleMap v1.4 2D MONAI UNet."
     ),
     "peak_memory_gb": 2.4,
@@ -74,6 +79,52 @@ MODEL: ModelDeclaration = {
         "output_dir": "musclemap_out",
     },
 }
+
+
+def _check_chunking(chunk_size: int | None, overlap_percent: int) -> None:
+    if isinstance(cast(object, chunk_size), bool) or (
+        chunk_size is not None
+        and (not isinstance(cast(object, chunk_size), int) or chunk_size < 1)
+    ):
+        raise InvalidInputError("chunk_size must be a positive integer or omitted")
+    if isinstance(cast(object, overlap_percent), bool) or not isinstance(
+        cast(object, overlap_percent), int
+    ):
+        raise InvalidInputError("overlap_percent must be an integer in [0, 99]")
+    if not 0 <= overlap_percent < 100:
+        raise InvalidInputError("overlap_percent must be in [0, 99]")
+
+
+def estimate_peak_bytes(
+    *, arguments: Mapping[str, object], images: Sequence[EstimateImage],
+    device: Mapping[str, object],
+) -> int | None:
+    """Budget the active chunk on the 1 mm in-plane grid, retaining source depth."""
+    if len(images) != 1 or arguments.get("weights_path") is not None:
+        return None
+    shape = images[0]["shape"]
+    extent = physical_extent_mm(images[0])
+    if extent is None:
+        return None
+    chunk = arguments.get("chunk_size")
+    if chunk is None:
+        chunk = 8
+    if type(chunk) is not int or chunk < 1:
+        return None
+    x, y = (max(256, math.ceil(n)) for n in extent[:2])
+    # The measured eight-slice run uses a 543 x 543 x 567 CT at 1.5 mm.
+    # Allow for 114 output channels in larger chunks before foreground cropping.
+    extra = max(0, x * y * min(chunk, shape[2]) - 815 * 815 * 8)
+    baseline = 4_400_000_000 if arguments.get("precision") == "source-fp32" else 2_400_000_000
+    return baseline + 4 * 114 * extra
+
+
+def validate_arguments(
+    *, chunk_size: int | None, overlap_percent: int, precision: str, **_: object,
+) -> None:
+    """Validate axial chunking and arithmetic before reading the volume."""
+    _check_chunking(chunk_size, overlap_percent)
+    _check_precision(precision)
 
 
 def run(
@@ -247,17 +298,7 @@ def _source(
     source = input_file("image_path", image_path)
     if not source.name.lower().endswith((".nii", ".nii.gz")):
         raise InvalidInputError(f"image_path must be a .nii or .nii.gz file: {source}")
-    if isinstance(cast(object, chunk_size), bool) or (
-        chunk_size is not None
-        and (not isinstance(cast(object, chunk_size), int) or chunk_size < 1)
-    ):
-        raise InvalidInputError("chunk_size must be a positive integer or omitted")
-    if isinstance(cast(object, overlap_percent), bool) or not isinstance(
-        cast(object, overlap_percent), int
-    ):
-        raise InvalidInputError("overlap_percent must be an integer in [0, 99]")
-    if not 0 <= overlap_percent < 100:
-        raise InvalidInputError("overlap_percent must be in [0, 99]")
+    _check_chunking(chunk_size, overlap_percent)
     return source
 
 
@@ -286,6 +327,20 @@ def _load_network(weights: Path, spec: ModelSpec, precision: Precision) -> Muscl
         raise ModelExecutionError(f"MuscleMap inference failed: {error}") from error
 
 
+def _voxel_counts(labels: Int16Array) -> dict[str, int]:
+    """Count foreground IDs without converting an entire mask to platform integers."""
+    import numpy as np
+
+    counts = np.zeros(max(_SPEC.class_labels) + 1, dtype=np.int64)
+    flat = labels.ravel(order="K")
+    # Ignore the dominant background bin and bound the intp conversion.
+    block = 1 << 19
+    for start in range(0, flat.size, block):
+        part = flat[start:start + block]
+        counts += np.bincount(part[part != 0], minlength=counts.size)
+    return {str(i): int(n) for i, n in enumerate(counts) if i and n}
+
+
 def _segment(
     network: MuscleMapUNet,
     mx: MlxRuntime,
@@ -300,7 +355,6 @@ def _segment(
     started: float,
 ) -> dict[str, object]:
     """Infer one volume, then write and describe its mask."""
-    import numpy as np
     from medmlx_core.files import publish
     from medmlx_core.transforms import axis_codes
 
@@ -317,18 +371,13 @@ def _segment(
             overlap_percent=overlap_percent,
             source_volume=volume,
         )
+        counts = _voxel_counts(labels)
     except (ValueError, RuntimeError) as error:
         raise ModelExecutionError(f"MuscleMap inference failed: {error}") from error
-    label_ids, label_counts = np.unique(labels, return_counts=True)
     try:
         publish({mask_path: lambda staged: write_mask(staged, labels, volume)})
     except OSError as error:
         raise ModelExecutionError(f"Could not write MuscleMap mask: {error}") from error
-    counts = {
-        str(int(value)): int(count)
-        for value, count in zip(label_ids, label_counts, strict=True)
-        if int(value) != 0
-    }
     return {
         "outputs": {"mask": mask_path.resolve().as_posix()},
         "artifacts": {

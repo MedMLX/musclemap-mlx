@@ -75,6 +75,10 @@ def test_public_runner_writes_the_recorded_mask(
         expected = fixture["labels"]
     assert np.array_equal(mask, expected)
     details = cast(dict[str, object], result["details"])
+    ids, counts = np.unique(expected, return_counts=True)
+    assert details["voxel_counts"] == {
+        str(int(i)): int(n) for i, n in zip(ids, counts, strict=True) if i != 0
+    }
     assert cast(bool, details["chunked"]) is False
     assert cast(int, details["chunk_size"]) == 4
     assert len(cast(list[dict[str, str | int]], details["labels"])) == 114
