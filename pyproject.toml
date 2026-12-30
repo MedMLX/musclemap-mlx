@@ -75,7 +75,7 @@ dev = [
 [tool.uv]
 environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
 required-environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
-constraint-dependencies = ["setuptools>=84.1.0", "filelock>=4.2.1"]
+constraint-dependencies = ["setuptools>=84.1.0", "filelock>=4.3.0"]
 [tool.hatch.build.targets.wheel]
 packages = ["src/musclemap_mlx"]
 [tool.hatch.build.targets.sdist]
