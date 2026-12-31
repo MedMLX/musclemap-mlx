@@ -24,7 +24,9 @@ from medmlx_core.errors import (
     InvalidInputError,
     ModelExecutionError,
 )
+from medmlx_core.loaded_model import LoadedModel
 from medmlx_core.outputs import artifact
+from medmlx_core.precision_tiers import parse_precision
 from medmlx_core.runtime import import_mlx
 from medmlx_core.weights import weights_file, weights_revision
 
@@ -124,7 +126,7 @@ def validate_arguments(
 ) -> None:
     """Validate axial chunking and arithmetic before reading the volume."""
     _check_chunking(chunk_size, overlap_percent)
-    _check_precision(precision)
+    parse_precision(precision, _PRECISIONS)
 
 
 def run(
@@ -185,7 +187,7 @@ def run(
     """
     started = time.perf_counter()
     source = _source(image_path, chunk_size, overlap_percent)
-    _check_precision(precision)
+    parse_precision(precision, _PRECISIONS)
     mask_path = _mask_target(source, output_dir, overwrite)
     from medmlx_core.volumes import read_monai_volume
 
@@ -202,7 +204,7 @@ def run(
     )
 
 
-class MuscleMapModel:
+class MuscleMapModel(LoadedModel["MuscleMapUNet"]):
     """One loaded MuscleMap network reused for serial volumes until :meth:`close`.
 
     Weight admission and network construction happen once, for one ``precision``;
@@ -212,6 +214,8 @@ class MuscleMapModel:
     at loading.
     """
 
+    label = "MuscleMap model"
+
     def __init__(
         self,
         *,
@@ -219,13 +223,13 @@ class MuscleMapModel:
         precision: Literal["source-fp32", "fast-fp16"] = DEFAULT_PRECISION,
     ) -> None:
         """Admit and load the checkpoint, raising like :func:`run`."""
-        _check_precision(precision)
+        parse_precision(precision, _PRECISIONS)
         weights = weights_file(MODEL_ID, weights_path, CONVERTED_NAME)
         self._spec = _load_spec(weights)
-        self._mx = import_mlx()
+        mx = import_mlx()
         self._precision = precision
         self._revision = weights_revision(weights.parent)
-        self._network: MuscleMapUNet | None = _load_network(weights, self._spec, precision)
+        super().__init__(_load_network(weights, self._spec, precision), mx)
 
     def run(
         self,
@@ -241,9 +245,7 @@ class MuscleMapModel:
         Raises:
             RuntimeError: The model is closed.
         """
-        network = self._network
-        if network is None:
-            raise RuntimeError("MuscleMap model is closed")
+        network = self.network
         started = time.perf_counter()
         source = _source(image_path, chunk_size, overlap_percent)
         mask_path = _mask_target(source, output_dir, overwrite)
@@ -261,19 +263,6 @@ class MuscleMapModel:
             # Return this case's freed buffers so the next case starts from the
             # resident weights alone, as a one-shot run in a new process would.
             self._mx.clear_cache()
-
-    def close(self) -> None:
-        """Release the network; later :meth:`run` calls raise ``RuntimeError``."""
-        self._network = None
-        self._mx.clear_cache()
-
-    def __enter__(self) -> MuscleMapModel:
-        """Return this model for a ``with`` block that closes it on exit."""
-        return self
-
-    def __exit__(self, *args: object) -> None:
-        """Close the model."""
-        self.close()
 
 
 def load_model(
@@ -300,12 +289,6 @@ def _source(
         raise InvalidInputError(f"image_path must be a .nii or .nii.gz file: {source}")
     _check_chunking(chunk_size, overlap_percent)
     return source
-
-
-def _check_precision(precision: str) -> None:
-    """Reject an unknown precision."""
-    if precision not in _PRECISIONS:
-        raise InvalidInputError(f"precision must be one of {', '.join(_PRECISIONS)}")
 
 
 def _mask_target(source: Path, output_dir: str | os.PathLike[str], overwrite: bool) -> Path:
