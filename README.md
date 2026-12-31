@@ -30,6 +30,9 @@ Segment 113 muscles and bones in whole-body MRI or CT scans with MuscleMap v1.4.
 
 ## Install
 
+Use Python 3.13 or 3.14 on an Apple Silicon Mac with Metal. In a fresh project folder,
+create a virtual environment with [uv](https://docs.astral.sh/uv/getting-started/installation/).
+
 ```bash
 uv venv --python 3.13
 source .venv/bin/activate
@@ -132,9 +135,19 @@ compare this port with the pinned MuscleMap v1.4 reference on CT and MRI.
 
 Follow the [MedMLX MCP setup guide](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md) to run `musclemap` from an MCP client. Weights download on first use.
 
+For the CLI and MCP server, install the `segment` group in an isolated tool
+environment. Skip the install if you already have `medmlx[all,mcp]`.
+
 ```sh
-uv tool install --python 3.13 "medmlx[all,mcp]"
+uv tool install --python 3.13 "medmlx[segment,mcp]>=0.17.0"
+medmlx doctor musclemap
 medmlx describe musclemap
+```
+
+Open `outputs/cli-muscle/mask.nii.gz` over the source MRI to inspect the muscle and bone labels.
+
+```sh
+medmlx run musclemap image_path=mri.nii.gz output_dir=outputs/cli-muscle
 ```
 
 ## License
