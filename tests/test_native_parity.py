@@ -37,18 +37,31 @@ def test_network_64_shapes_and_finiteness(
     np.savez_compressed(output / "network64_candidate.npz", logits=logits)
 
 
-def test_small_pipeline_labels_match_monai(
-    mx: MlxRuntime, weights_dir: Path, reference_dir: Path
+@pytest.mark.parametrize(
+    ("image", "fixture_name", "key", "chunk", "expected_chunk"),
+    [
+        ("small", "pipeline", "labels", None, (4, False)),
+        ("small", "pipeline_chunked", "labels", 2, (2, True)),
+        ("window", "windows", "labels", None, (2, False)),
+        ("large_oblique", "large_oblique", "labels_whole", 20, (20, False)),
+        ("large_oblique", "large_oblique", "labels_chunked", None, (8, True)),
+        ("large_oblique", "large_oblique", "labels_chunked2", 2, (2, True)),
+    ],
+)
+def test_pipeline_matches_monai(
+    mx: MlxRuntime, weights_dir: Path, reference_dir: Path, image: str,
+    fixture_name: str, key: str, chunk: int | None, expected_chunk: tuple[int, bool],
 ) -> None:
     network = load_network(weights_dir / CONVERTED_NAME, default_spec())
-    volume = read_monai_volume(reference_dir / "small_input.nii.gz")
-    labels, chunk_size, chunked = infer_volume(
-        volume.data, volume.affine, default_spec(), network, chunk_size=None, overlap_percent=90
+    volume = read_monai_volume(reference_dir / f"{image}_input.nii.gz")
+    labels, used, chunked = infer_volume(
+        volume.data, volume.affine, default_spec(), network, chunk_size=chunk
     )
-    assert (chunk_size, chunked) == (4, False)
-    with np.load(reference_dir / "pipeline.npz", allow_pickle=False) as fixture:
-        expected = fixture["labels"]
-    assert np.array_equal(labels, expected)
+    assert (used, chunked) == expected_chunk
+    with np.load(reference_dir / f"{fixture_name}.npz", allow_pickle=False) as fixture:
+        assert np.array_equal(labels, fixture[key])
+    if key == "labels_chunked2":
+        assert np.count_nonzero(labels) > 0
 
 
 def test_public_runner_writes_the_recorded_mask(
@@ -87,64 +100,6 @@ def test_public_runner_writes_the_recorded_mask(
     assert cast(float, details["duration_seconds"]) > 0
 
 
-def test_large_whole_pipeline_matches_monai(
-    mx: MlxRuntime, weights_dir: Path, reference_dir: Path
-) -> None:
-    network = load_network(weights_dir / CONVERTED_NAME, default_spec())
-    volume = read_monai_volume(reference_dir / "large_oblique_input.nii.gz")
-    labels, chunk_size, chunked = infer_volume(
-        volume.data,
-        volume.affine,
-        default_spec(),
-        network,
-        chunk_size=int(volume.data.shape[2]),
-        overlap_percent=90,
-    )
-    assert (chunk_size, chunked) == (20, False)
-    with np.load(reference_dir / "large_oblique.npz", allow_pickle=False) as fixture:
-        expected = fixture["labels_whole"]
-    assert np.array_equal(labels, expected)
-
-
-def test_large_default_chunking_matches_monai(
-    mx: MlxRuntime, weights_dir: Path, reference_dir: Path
-) -> None:
-    network = load_network(weights_dir / CONVERTED_NAME, default_spec())
-    volume = read_monai_volume(reference_dir / "large_oblique_input.nii.gz")
-    labels, chunk_size, chunked = infer_volume(
-        volume.data,
-        volume.affine,
-        default_spec(),
-        network,
-        chunk_size=None,
-        overlap_percent=90,
-    )
-    assert (chunk_size, chunked) == (8, True)
-    with np.load(reference_dir / "large_oblique.npz", allow_pickle=False) as fixture:
-        expected = fixture["labels_chunked"]
-    assert np.array_equal(labels, expected)
-
-
-def test_large_chunk_size_two_matches_monai(
-    mx: MlxRuntime, weights_dir: Path, reference_dir: Path
-) -> None:
-    network = load_network(weights_dir / CONVERTED_NAME, default_spec())
-    volume = read_monai_volume(reference_dir / "large_oblique_input.nii.gz")
-    labels, chunk_size, chunked = infer_volume(
-        volume.data,
-        volume.affine,
-        default_spec(),
-        network,
-        chunk_size=2,
-        overlap_percent=90,
-    )
-    assert (chunk_size, chunked) == (2, True)
-    with np.load(reference_dir / "large_oblique.npz", allow_pickle=False) as fixture:
-        expected = fixture["labels_chunked2"]
-    assert np.array_equal(labels, expected)
-    assert np.count_nonzero(labels) > 0
-
-
 def test_auto_chunking_is_eight_slices(mx: MlxRuntime, weights_dir: Path) -> None:
     data = np.zeros((64, 64, 10), dtype=np.float32)
     ys, xs = np.mgrid[0:64, 0:64]
@@ -165,31 +120,3 @@ def test_auto_chunking_is_eight_slices(mx: MlxRuntime, weights_dir: Path) -> Non
     assert labels.shape == data.shape
     assert labels.dtype == np.int16
     assert set(np.unique(labels).tolist()) <= set(default_spec().class_labels)
-
-
-def test_chunked_pipeline_labels_match_monai(
-    mx: MlxRuntime, weights_dir: Path, reference_dir: Path
-) -> None:
-    network = load_network(weights_dir / CONVERTED_NAME, default_spec())
-    volume = read_monai_volume(reference_dir / "small_input.nii.gz")
-    labels, chunk_size, chunked = infer_volume(
-        volume.data, volume.affine, default_spec(), network, chunk_size=2, overlap_percent=90
-    )
-    assert (chunk_size, chunked) == (2, True)
-    with np.load(reference_dir / "pipeline_chunked.npz", allow_pickle=False) as fixture:
-        expected = fixture["labels"]
-    assert np.array_equal(labels, expected)
-
-
-def test_window_pipeline_labels_match_monai(
-    mx: MlxRuntime, weights_dir: Path, reference_dir: Path
-) -> None:
-    network = load_network(weights_dir / CONVERTED_NAME, default_spec())
-    volume = read_monai_volume(reference_dir / "window_input.nii.gz")
-    labels, chunk_size, chunked = infer_volume(
-        volume.data, volume.affine, default_spec(), network, chunk_size=None, overlap_percent=90
-    )
-    assert (chunk_size, chunked) == (2, False)
-    with np.load(reference_dir / "windows.npz", allow_pickle=False) as fixture:
-        expected = fixture["labels"]
-    assert np.array_equal(labels, expected)

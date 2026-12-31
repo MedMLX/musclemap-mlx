@@ -130,6 +130,10 @@ class PreparedVolume:
     geometry: VolumeGeometry
 
 
+class EmptyForegroundError(ValueError):
+    """The normalized image contains no positive voxels."""
+
+
 def preprocess(data: Float32Array, affine: Float64Array, spec: ModelSpec) -> PreparedVolume:
     """Apply the publisher's orientation, spacing, normalization, crop and pad."""
     if data.ndim != 3:
@@ -151,7 +155,7 @@ def preprocess(data: Float32Array, affine: Float64Array, spec: ModelSpec) -> Pre
     normalized = _normalize_nonzero(spaced)
     crop_start, crop_end = foreground_box(normalized, CROP_MARGIN)
     if any(end <= start for start, end in zip(crop_start, crop_end, strict=True)):
-        raise ValueError("MuscleMap found no positive foreground after normalization")
+        raise EmptyForegroundError("MuscleMap found no positive foreground after normalization")
     crop_shape = _shape3(
         tuple(end - start for start, end in zip(crop_start, crop_end, strict=True))
     )
@@ -181,7 +185,9 @@ def preprocess(data: Float32Array, affine: Float64Array, spec: ModelSpec) -> Pre
     return PreparedVolume(data=np.ascontiguousarray(padded), geometry=geometry)
 
 
-def read_chunk(volume: Volume[np.float32], start: int, end: int) -> Volume[np.float32]:
+def read_chunk(
+    volume: Volume[np.float32], start: int, end: int, *, axis: int = 2
+) -> Volume[np.float32]:
     """Slice an axial chunk and apply NiBabel's source-header storage scaling in memory.
 
     ``mm_util._write_temp_chunk`` writes float32 pixels with the original storage
@@ -192,7 +198,8 @@ def read_chunk(volume: Volume[np.float32], start: int, end: int) -> Volume[np.fl
     out_dtype = header.get_data_dtype()
     slope = float(header["scl_slope"].item())
     inter = float(header["scl_inter"].item())
-    chunk = np.ascontiguousarray(volume.data[..., start:end], dtype=np.float32)
+    slab = np.moveaxis(volume.data, axis, 0)[start:end]
+    chunk = np.ascontiguousarray(np.moveaxis(slab, 0, axis), dtype=np.float32)
     if (
         out_dtype == np.dtype(np.float32)
         and (np.isnan(slope) or slope in (0.0, 1.0))
@@ -237,14 +244,13 @@ class AxisAlignedInverse2D:
 def axis_aligned_inverse_2d(geometry: VolumeGeometry) -> AxisAlignedInverse2D | None:
     """Return 1D bilinear coordinates when inverse spacing is diagonal with identity Z."""
     inv = np.linalg.solve(geometry.spaced_affine, geometry.oriented_affine)
-    diag = np.diag(np.diag(inv[:3, :3]))
-    # Exact identity Z row (inv[2, :] == [0, 0, 1, 0]) is required; Z cropping shifts indices
-    # via crop_start_d only when spaced Z matches oriented Z identically.
+    # Bound the total displacement ignored by the separable inverse. Float32
+    # sforms can introduce tiny cross-axis terms even for a pure rotation.
+    separable = np.diag([inv[0, 0], inv[1, 1], 1.0])
+    error = np.abs(inv[:3, :3] - separable) @ (np.asarray(geometry.oriented_shape) - 1)
+    error[2] += abs(inv[2, 3])
     if (
-        not np.allclose(inv[:3, :3], diag, atol=1e-9)
-        or not np.allclose(inv[2, :2], 0.0, atol=1e-9)
-        or not np.isclose(inv[2, 2], 1.0, atol=1e-9)
-        or not np.isclose(inv[2, 3], 0.0, atol=1e-9)
+        not np.all(error < 1e-3)
         or geometry.spaced_shape[2] != geometry.oriented_shape[2]
         or geometry.crop_start[2] < 0
         or geometry.crop_start[2] + geometry.crop_shape[2] > geometry.spaced_shape[2]

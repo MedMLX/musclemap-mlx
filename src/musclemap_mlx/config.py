@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal, cast
 
@@ -146,66 +145,34 @@ def load_model_config(path: Path) -> ModelSpec:
     model = _mapping(root.get("model"), "model")
     raw_labels = _sequence(root.get("labels"), "labels")
 
+    spec = default_spec()
     labels = tuple(_parse_label(item, index) for index, item in enumerate(raw_labels))
-    if len(labels) != EXPECTED_LABELS:
-        raise ValueError(f"expected {EXPECTED_LABELS} anatomical labels, got {len(labels)}")
-    values = {label.value for label in labels}
-    if len(values) != len(labels) or 0 in values or min(values) < 1:
-        raise ValueError("anatomical label IDs must be unique positive integers")
-    if tuple(sorted(values)) != tuple(label.value for label in labels):
-        raise ValueError("publisher labels are not in ascending anatomical ID order")
-    if tuple((label.value, label.region, label.anatomy, label.side) for label in labels) != LABELS:
+    if labels != spec.labels:
         raise ValueError("publisher labels differ from the pinned v1.4 anatomical table")
-
-    spatial_dims = _integer(model.get("spatial_dims"), "spatial_dims")
-    in_channels = _integer(model.get("in_channels"), "in_channels")
-    out_channels = _integer(model.get("out_channels"), "out_channels")
-    num_res_units = _integer(model.get("num_res_units"), "num_res_units")
-    channels = _integers(model.get("channels"), "channels")
-    strides = _integers(model.get("strides"), "strides")
-    roi_size = _integers(parameters.get("roi_size"), "roi_size")
-    pix_dim = _floats(parameters.get("pix_dim"), "pix_dim")
+    for field, value in (
+        ("spatial_dims", spec.spatial_dims), ("in_channels", spec.in_channels),
+        ("out_channels", spec.out_channels), ("num_res_units", spec.num_res_units),
+    ):
+        if _integer(model.get(field), field) != value:
+            raise ValueError(f"MuscleMap v1.4 requires {field}={value}")
+    for field, expected in (("channels", spec.channels), ("strides", spec.strides)):
+        if _integers(model.get(field), field) != expected:
+            raise ValueError(f"MuscleMap v1.4 requires {field}={expected}")
+    if model.get("act") != spec.act or model.get("norm") != spec.norm:
+        raise ValueError("MuscleMap v1.4 requires LeakyReLU and instance normalization")
+    if _number(model.get("version"), "version") != float(spec.version):
+        raise ValueError("MuscleMap native MLX port implements configuration version 1.4")
+    if _integers(parameters.get("roi_size"), "roi_size") != spec.roi_size:
+        raise ValueError(f"MuscleMap v1.4 requires roi_size={spec.roi_size}")
+    pix_dim = _sequence(parameters.get("pix_dim"), "pix_dim")
+    if tuple(_number(item, "pix_dim") for item in pix_dim) != spec.pix_dim:
+        raise ValueError(f"MuscleMap v1.4 requires pix_dim={spec.pix_dim}")
     window_batch = _integer(
         parameters.get("spatial_window_batch_size"), "spatial_window_batch_size"
     )
-    version = f"{_number(model.get('version'), 'version'):g}"
-    act = _string(model.get("act"), "act")
-    norm = _string(model.get("norm"), "norm")
-
-    if spatial_dims != 2:
-        raise ValueError("MuscleMap v1.4 native MLX port requires spatial_dims=2")
-    if in_channels != 1 or out_channels != EXPECTED_OUTPUTS:
-        raise ValueError("MuscleMap v1.4 requires one input and 114 output channels")
-    if channels != EXPECTED_CHANNELS or strides != EXPECTED_STRIDES:
-        raise ValueError("MuscleMap v1.4 channels/strides differ from the pinned UNet")
-    if num_res_units != 2:
-        raise ValueError("MuscleMap v1.4 requires two residual units per encoder stage")
-    if act != "LeakyReLU" or norm != "instance":
-        raise ValueError("MuscleMap v1.4 requires LeakyReLU and instance normalization")
-    if roi_size != EXPECTED_ROI:
-        raise ValueError(f"MuscleMap v1.4 requires roi_size={EXPECTED_ROI}")
-    if pix_dim != EXPECTED_PIXDIM:
-        raise ValueError(f"MuscleMap v1.4 requires pix_dim={EXPECTED_PIXDIM}")
     if window_batch < 1:
         raise ValueError("spatial_window_batch_size must be positive")
-    if tuple(_version_parts(version)) != (1, 4):
-        raise ValueError("MuscleMap native MLX port implements configuration version 1.4")
-
-    return ModelSpec(
-        version=version,
-        spatial_dims=2,
-        in_channels=1,
-        out_channels=114,
-        channels=channels,
-        strides=strides,
-        num_res_units=num_res_units,
-        act="LeakyReLU",
-        norm="instance",
-        roi_size=(roi_size[0], roi_size[1]),
-        pix_dim=(pix_dim[0], pix_dim[1], pix_dim[2]),
-        spatial_window_batch_size=window_batch,
-        labels=labels,
-    )
+    return replace(spec, spatial_window_batch_size=window_batch)
 
 
 def expected_parameters(spec: ModelSpec) -> ParameterInventory:
@@ -236,14 +203,12 @@ def expected_parameters(spec: ModelSpec) -> ParameterInventory:
             add(f"{prefix}.residual.weight", (out_channels, in_channels, kernel, kernel))
             add(f"{prefix}.residual.bias", (out_channels,))
 
-    def up_layer(prefix: str, in_channels: int, out_channels: int, is_top: bool) -> None:
+    def up_layer(prefix: str, in_channels: int, out_channels: int) -> None:
         deconv = f"{prefix}.0.conv.weight"
         deconv_weights.add(deconv)
         add(deconv, (in_channels, out_channels, 3, 3))
         add(f"{prefix}.0.conv.bias", (out_channels,))
         residual_unit(f"{prefix}.1", out_channels, out_channels, 1, 1)
-        # The final top residual unit is conv-only; instance norm has no parameters.
-        _ = is_top
 
     def block(
         down_prefix: str,
@@ -253,7 +218,6 @@ def expected_parameters(spec: ModelSpec) -> ParameterInventory:
         out_channels: int,
         channels: tuple[int, ...],
         strides: tuple[int, ...],
-        is_top: bool,
     ) -> None:
         channel_values = list(channels)
         stride_values = list(strides)
@@ -269,7 +233,6 @@ def expected_parameters(spec: ModelSpec) -> ParameterInventory:
                 channels_here,
                 tuple(channel_values[1:]),
                 tuple(stride_values[1:]),
-                False,
             )
             up_channels = channels_here * 2
         else:
@@ -282,7 +245,7 @@ def expected_parameters(spec: ModelSpec) -> ParameterInventory:
                 spec.num_res_units,
             )
             up_channels = channels_here + next_channels
-        up_layer(up_prefix, up_channels, out_channels, is_top)
+        up_layer(up_prefix, up_channels, out_channels)
 
     block(
         "model.0",
@@ -292,7 +255,6 @@ def expected_parameters(spec: ModelSpec) -> ParameterInventory:
         spec.out_channels,
         spec.channels,
         spec.strides,
-        True,
     )
     return ParameterInventory(shapes=shapes, deconv_weights=frozenset(deconv_weights))
 
@@ -340,22 +302,3 @@ def _number(value: object, what: str) -> float:
 def _integers(value: object, what: str) -> tuple[int, ...]:
     values = _sequence(value, what)
     return tuple(_integer(item, f"{what}[]") for item in values)
-
-
-def _floats(value: object, what: str) -> tuple[float, ...]:
-    values = _sequence(value, what)
-    result: list[float] = []
-    for item in values:
-        if isinstance(item, bool) or not isinstance(item, (int, float)):
-            raise ValueError(f"{what} must contain numbers")
-        result.append(float(item))
-    return tuple(result)
-
-
-def _version_parts(version: str) -> Sequence[int]:
-    parts: list[int] = []
-    for component in version.split("."):
-        if not component.isdigit():
-            raise ValueError(f"unsupported model version: {version}")
-        parts.append(int(component))
-    return parts

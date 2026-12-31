@@ -26,7 +26,8 @@ from typing import TYPE_CHECKING, Literal
 
 from medmlx_core.typing import MetalKernel, MlxRuntime
 from medmlx_core.winograd import (
-    WINOGRAD_LANE_INDEX,
+    WINOGRAD_INPUT_SOURCE,
+    WINOGRAD_OUTPUT_SOURCE,
     WINOGRAD_TABLES,
     WinogradConv2D,
     winograd_conv2d,
@@ -64,6 +65,15 @@ _STATISTICS = """const float4 stat = ((const device float4*)statistics)[
 _WEIGHT = "weights[((size_t)tile.z * H + y) * W + x]"
 
 
+def _fuse(source: str, loop: str, expression: str, replacement: str, read: _Read) -> str:
+    """Specialize core's tile transforms only at their channel loop and image access."""
+    if source.count(loop) != 1 or source.count(expression) != 1:
+        raise RuntimeError("Incompatible medmlx-core Winograd transform source")
+    if read == "normalized":
+        source = source.replace(loop, loop + "\n        " + _STATISTICS)
+    return source.replace(expression, replacement)
+
+
 def _input_source(read: _Read) -> str:
     """(N, H, W, C) to (64, tiles, C), reading zero outside the image.
 
@@ -77,57 +87,9 @@ def _input_source(read: _Read) -> str:
         "normalized": f"normalize({stored}, stat)",
         "blended": f"{stored} / {_WEIGHT}",
     }[read]
-    source = """
-    const int H = inp_shape[1];
-    const int W = inp_shape[2];
-    const int C = inp_shape[3];
-    const uint3 tile = threadgroup_position_in_grid;
-    const uint3 grid = threadgroups_per_grid;
-    const size_t tiles = (size_t)grid.x * grid.y * grid.z;
-    const size_t tile_index = ((size_t)tile.z * grid.y + tile.y) * grid.x + tile.x;
-    simdgroup_matrix<float, 8, 8> B;
-    B.thread_elements()[0] = WINOGRAD_INPUT[sm][sn];
-    B.thread_elements()[1] = WINOGRAD_INPUT[sm][sn + 1];
-    simdgroup_matrix<float, 8, 8> Bt;
-    Bt.thread_elements()[0] = WINOGRAD_INPUT[sn][sm];
-    Bt.thread_elements()[1] = WINOGRAD_INPUT[sn + 1][sm];
-    const int kh = 4 * (group / 2);
-    const int kw = 4 * (group % 2);
-    const int y0 = 6 * (int)tile.y - 1 + kh;
-    const int x0 = 6 * (int)tile.x - 1 + kw;
-    const device T* image = inp + (size_t)tile.z * H * W * C;
-    device T* first = out + ((size_t)(sm * 8 + sn) * tiles + tile_index) * C;
-    device T* second = out + ((size_t)(sm * 8 + sn + 1) * tiles + tile_index) * C;
-    threadgroup T shared[8][8][32];
-    for (int base = 0; base < C; base += 32) {
-        STATISTICS
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (int h = 0; h < 4; ++h) {
-            for (int w = 0; w < 4; ++w) {
-                const int y = y0 + h;
-                const int x = x0 + w;
-                const bool inside = (uint)y < (uint)H && (uint)x < (uint)W;
-                T value = T(0);
-                if (inside) {
-                    value = LOAD;
-                }
-                shared[kh + h][kw + w][lane] = value;
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (int c = group; c < 32; c += 4) {
-            simdgroup_matrix<float, 8, 8> I;
-            I.thread_elements()[0] = shared[sm][sn][c];
-            I.thread_elements()[1] = shared[sm][sn + 1][c];
-            simdgroup_matrix<float, 8, 8> transformed = (Bt * I) * B;
-            first[base + c] = static_cast<T>(transformed.thread_elements()[0]);
-            second[base + c] = static_cast<T>(transformed.thread_elements()[1]);
-        }
-    }
-"""
-    return WINOGRAD_LANE_INDEX + source.replace(
-        "STATISTICS", _STATISTICS if read == "normalized" else ""
-    ).replace("LOAD", load)
+    return _fuse(
+        WINOGRAD_INPUT_SOURCE, "for (int base = 0; base < C; base += 32) {", stored, load, read
+    )
 
 
 def _output_source(residual: _Read) -> str:
@@ -137,64 +99,15 @@ def _output_source(residual: _Read) -> str:
     ``residual`` tensor the way the input transform read it.
     """
     value = "shared[kh + h][kw + w][lane]"
-    statistics = _STATISTICS if residual == "normalized" else ""
     added = {
         "normalized": "normalize(residual[offset], stat)",
         "blended": f"residual[offset] / {_WEIGHT}",
     }[residual]
     # Two sums, each rounded to T, like the elementwise (conv + bias) + residual.
     value = f"static_cast<T>(static_cast<T>({value} + bias[base + lane]) + {added})"
-    return (
-        WINOGRAD_LANE_INDEX
-        + f"""
-    const int H = image_shape[0];
-    const int W = image_shape[1];
-    const int O = products_shape[2];
-    const uint3 tile = threadgroup_position_in_grid;
-    const uint3 grid = threadgroups_per_grid;
-    const size_t tiles = (size_t)grid.x * grid.y * grid.z;
-    const size_t tile_index = ((size_t)tile.z * grid.y + tile.y) * grid.x + tile.x;
-    simdgroup_matrix<float, 8, 8> A;
-    A.thread_elements()[0] = WINOGRAD_OUTPUT[sm][sn];
-    A.thread_elements()[1] = WINOGRAD_OUTPUT[sm][sn + 1];
-    simdgroup_matrix<float, 8, 8> At;
-    At.thread_elements()[0] = WINOGRAD_OUTPUT[sn][sm];
-    At.thread_elements()[1] = WINOGRAD_OUTPUT[sn + 1][sm];
-    const int kh = 3 * (group / 2);
-    const int kw = 3 * (group % 2);
-    const device T* first = products + ((size_t)(sm * 8 + sn) * tiles + tile_index) * O;
-    const device T* second =
-        products + ((size_t)(sm * 8 + sn + 1) * tiles + tile_index) * O;
-    threadgroup T shared[6][6][32];
-    for (int base = 0; base < O; base += 32) {{
-        {statistics}
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (int c = group; c < 32; c += 4) {{
-            simdgroup_matrix<float, 8, 8> M;
-            M.thread_elements()[0] = first[base + c];
-            M.thread_elements()[1] = second[base + c];
-            simdgroup_matrix<float, 8, 8> restored = (At * (M * A));
-            if (sm < 6 && sn < 6) {{
-                shared[sm][sn][c] = static_cast<T>(restored.thread_elements()[0]);
-            }}
-            if (sm < 6 && sn + 1 < 6) {{
-                shared[sm][sn + 1][c] = static_cast<T>(restored.thread_elements()[1]);
-            }}
-        }}
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (int h = 0; h < 3; ++h) {{
-            for (int w = 0; w < 3; ++w) {{
-                const int y = 6 * (int)tile.y + kh + h;
-                const int x = 6 * (int)tile.x + kw + w;
-                if (y < H && x < W) {{
-                    const size_t offset =
-                        (((size_t)tile.z * H + y) * W + x) * O + base + lane;
-                    out[offset] = {value};
-                }}
-            }}
-        }}
-    }}
-"""
+    return _fuse(
+        WINOGRAD_OUTPUT_SOURCE, "for (int base = 0; base < O; base += 32) {",
+        "out[offset] = shared[kh + h][kw + w][lane];", f"out[offset] = {value};", residual,
     )
 
 

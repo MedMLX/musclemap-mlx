@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import TYPE_CHECKING, cast
@@ -15,6 +15,7 @@ from medmlx_core.volumes import Volume
 
 from musclemap_mlx.config import INSTNORM_LEAKY_HEADER, ModelSpec
 from musclemap_mlx.geometry import (
+    EmptyForegroundError,
     Float32Array,
     Float64Array,
     Int16Array,
@@ -243,7 +244,7 @@ def infer_volume(
     """Segment one reader-grid volume and return labels plus chunking facts.
 
     ``chunk_size=None`` uses a conservative eight-slice chunk; a value at least
-    the volume depth runs one pass. Chunking follows the upstream CLI: each
+    the volume depth runs one pass. Each axial
     chunk is independently preprocessed, inferred, inverted and discretized,
     then the assembled label map gets the largest-component filter.
 
@@ -272,7 +273,9 @@ def infer_volume(
         raise ValueError(f"Expected a 3D volume, got shape {data.shape}")
     if not 0 <= overlap_percent < 100:
         raise ValueError("overlap_percent must be in [0, 100)")
-    depth = int(data.shape[2])
+    codes = axis_codes(affine)
+    axis = next(i for i, code in enumerate(codes) if code in "SI")
+    depth = int(data.shape[axis])
     if chunk_size is not None and (
         isinstance(cast(object, chunk_size), bool)
         or not isinstance(cast(object, chunk_size), int)
@@ -287,39 +290,36 @@ def infer_volume(
         return keep_largest_components(labels, inplace=True), effective, False
 
     full = np.zeros(data.shape, dtype=np.int16)
+    # Partition from inferior to superior so a partial final chunk covers the
+    # same anatomy when the source slice direction is reversed.
     ranges = [(start, min(start + effective, depth)) for start in range(0, depth, effective)]
-    # Prefetch only host NIfTI chunk reads in the worker thread; Metal preprocess() stays on main.
-    if source_volume is None:
-        for start, end in ranges:
-            prepared = preprocess(np.ascontiguousarray(data[..., start:end]), affine, spec)
+    if codes[axis] == "I":
+        ranges = [(depth - end, depth - start) for start, end in ranges]
+
+    def load_chunk(start: int, end: int) -> Float32Array:
+        if source_volume is not None:
+            return read_chunk(source_volume, start, end, axis=axis).data
+        return np.moveaxis(np.moveaxis(data, axis, 0)[start:end], 0, axis)
+
+    # Prefetch one host read. Metal preprocessing stays on the calling thread.
+    found_foreground = False
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pending = executor.submit(load_chunk, *ranges[0])
+        for index, (start, end) in enumerate(ranges):
+            chunk = pending.result()
+            if index + 1 < len(ranges):
+                pending = executor.submit(load_chunk, *ranges[index + 1])
+            try:
+                prepared = preprocess(chunk, affine, spec)
+            except EmptyForegroundError:
+                continue
+            found_foreground = True
             labels = _infer_prepared(prepared, spec, network, overlap)
-            if labels.shape != (data.shape[0], data.shape[1], end - start):
-                raise RuntimeError(
-                    "MuscleMap chunk labels do not match the requested slice range"
-                )
-            full[..., start:end] = labels
-    else:
-        volume = source_volume
-
-        def load_chunk(start: int, end: int) -> tuple[Float32Array, Float64Array]:
-            chunk = read_chunk(volume, start, end)
-            return chunk.data, chunk.affine
-
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            pending: Future[tuple[Float32Array, Float64Array]] = executor.submit(
-                load_chunk, *ranges[0]
-            )
-            for index, (start, end) in enumerate(ranges):
-                chunk_data, chunk_affine = pending.result()
-                if index + 1 < len(ranges):
-                    pending = executor.submit(load_chunk, *ranges[index + 1])
-                prepared = preprocess(chunk_data, chunk_affine, spec)
-                labels = _infer_prepared(prepared, spec, network, overlap)
-                if labels.shape != (data.shape[0], data.shape[1], end - start):
-                    raise RuntimeError(
-                        "MuscleMap chunk labels do not match the requested slice range"
-                    )
-                full[..., start:end] = labels
+            if labels.shape != chunk.shape:
+                raise RuntimeError("MuscleMap chunk labels do not match the requested slice range")
+            np.moveaxis(full, axis, 0)[start:end] = np.moveaxis(labels, axis, 0)
+    if not found_foreground:
+        raise EmptyForegroundError("MuscleMap found no positive foreground after normalization")
     return keep_largest_components(full, inplace=True), effective, True
 
 

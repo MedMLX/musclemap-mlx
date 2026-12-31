@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+from typing import cast
+
 import numpy as np
 import pytest
 
+from musclemap_mlx import pipeline
 from musclemap_mlx.config import default_spec
 from musclemap_mlx.geometry import (
+    PreparedVolume,
     axis_aligned_inverse_2d,
     keep_largest_components,
     preprocess,
 )
+from musclemap_mlx.network import MuscleMapUNet
 
 
 def _phantom() -> tuple[np.ndarray, np.ndarray]:
@@ -71,3 +77,44 @@ def test_largest_component_filter_keeps_one_region_per_label() -> None:
     assert int(np.count_nonzero(filtered == 1101)) == 4
     assert int(np.count_nonzero(filtered == 1102)) == 1
     assert filtered.dtype == np.int16
+
+
+@pytest.mark.parametrize("padding", [0.0, -1024.0])
+def test_axial_chunks_preserve_blank_slices_in_any_storage_order(
+    monkeypatch: pytest.MonkeyPatch, padding: float
+) -> None:
+    data = np.full((17, 19, 21), padding, dtype=np.float32)
+    data[:, :, :8] = np.arange(17 * 19 * 8, dtype=np.float32).reshape(17, 19, 8)
+    data[:, :, 16:] = data[:, :, :5]
+    expected = np.ones(data.shape, dtype=np.int16)
+    expected[:, :, 8:] = 0
+    calls: list[int] = []
+
+    def predict(prepared: PreparedVolume, *_: object) -> np.ndarray:
+        height, width, depth = prepared.geometry.oriented_shape
+        assert (height, width) == (17, 19)
+        calls.append(depth)
+        return np.ones(prepared.geometry.original_shape, dtype=np.int16)
+
+    monkeypatch.setattr(pipeline, "_infer_prepared", predict)
+    network = cast(MuscleMapUNet, object())
+    for order in ((0, 1, 2), (1, 2, 0), (2, 0, 1)):
+        for direction in (1, -1):
+            calls.clear()
+            affine = np.diag([1.0, 1.0, 3.0 * direction, 1.0])[:, [*order, 3]]
+            stored = data[:, :, ::direction].transpose(order)
+            labels, size, chunked = pipeline.infer_volume(stored, affine, default_spec(), network)
+            assert (size, chunked) == (8, True)
+            assert calls == [8, 5]
+            np.testing.assert_array_equal(labels, expected[:, :, ::direction].transpose(order))
+    with pytest.raises(ValueError, match="no positive foreground"):
+        pipeline.infer_volume(np.full_like(data, padding), np.eye(4), default_spec(), network)
+
+
+def test_inverse_limits_ignored_displacement_across_the_grid() -> None:
+    geometry = preprocess(*_phantom(), default_spec()).geometry
+    affine = geometry.oriented_affine.copy()
+    affine[0, 1] = 1e-7
+    assert axis_aligned_inverse_2d(replace(geometry, oriented_affine=affine)) is not None
+    affine[0, 1] = 1e-4
+    assert axis_aligned_inverse_2d(replace(geometry, oriented_affine=affine)) is None

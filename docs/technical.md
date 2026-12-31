@@ -33,19 +33,23 @@ measurements and the commands to reproduce them.
   restoration and orientation run on logits before argmax and anatomical
   remapping. The largest 6-connected components are selected after assembling
   all chunks.
-- **Chunking** (follows `mm_util.run_inference`): slice the last source storage
-  axis, write each float32 chunk using the source NIfTI header, then preprocess
+- **Chunking:** split along the inferior-to-superior axis, even when it is
+  stored first or second. Leave blank chunks as background and reject a scan
+  with no foreground in any chunk. As in `mm_util.run_inference`, preprocess
   each chunk independently. NiBabel rescales float32 data stored with an integer
   header, which can change zeros and therefore nonzero normalization. The native
-  runtime reproduces that round trip in a private temporary directory. Skipping
+  runtime reproduces that round trip in memory. Skipping
   it initially caused 228 CT and 190 MRI final-voxel differences in these
-  examples. The default is eight source slices. A chunk size at least the depth
+  examples. The default is eight axial slices. A chunk size at least the depth
   skips chunk serialization and processes the whole image. Comparisons require
   the same chunk size.
-- **Where it runs:** network inference, sliding-window extraction, Gaussian
-  blending and axis-aligned bilinear argmax run through MLX on Metal. The host
-  handles NIfTI I/O, preprocessing, oblique inverse geometry and
-  connected-component filtering. An unavailable Metal device fails explicitly.
+- **Where it runs:** MLX on Metal handles resampling, network inference,
+  sliding-window extraction, Gaussian blending and bilinear argmax. When the
+  inverse transform moves voxels across axes by less than 0.001 voxel and
+  preserves slice depth, the runtime reduces logits one slice at a time.
+  Otherwise it stages the chunk's 114 channels on the host for 3D resampling.
+  The host also handles NIfTI I/O, normalization and connected-component
+  filtering. An unavailable Metal device fails explicitly.
 - **Precision modes:** `source-fp32` keeps float32 weights and activations.
   `fast-fp16` (default) uses float16 network convolutions and
   `matmul`/`col2im` transposed convolutions, with float32 statistics in the
@@ -154,8 +158,8 @@ segmentation of the complete compact images, eight-slice chunks, 90% overlap:
   `atol=5e-4, rtol=1e-5` contract with maximum absolute error 1.42e-4. All
   24,980,592 blended logits of a two-slice CT workload were bit-identical.
 
-Chunked runs then prepare the next chunk (source-header round trip and
-preprocessing) on one worker thread while the current chunk runs on Metal.
+During chunked runs, one worker thread reads the next chunk and performs its
+source-header round trip. Metal preprocessing stays on the calling thread.
 Against `7a5169f`, twelve alternating pairs gave warm CT time of 5.79 → 5.50 s
 (paired 96% ratio interval 0.914–0.956) and MRI of 2.37 → 2.26 s
 (0.938–0.996). Peak process footprint was unchanged, and a window ran in about

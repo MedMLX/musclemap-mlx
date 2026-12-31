@@ -73,7 +73,7 @@ curl -L https://raw.githubusercontent.com/wasserth/TotalSegmentator/d89e47f73d24
 | `image_path` | One finite 3D MRI or CT in `.nii` or `.nii.gz`; the model is contrast-agnostic |
 | `output_dir` | Directory for `mask.nii.gz`; created if missing |
 | `weights_path` | Optional folder containing `model.safetensors` |
-| `chunk_size` | Positive number of axial slices per pass. The default `None` uses 8 slices. Set it to the full depth or greater for one pass. |
+| `chunk_size` | Axial slices per pass, regardless of storage order. The default `None` uses 8. Set a positive integer at least as large as the axial slice count for one pass. |
 | `overlap_percent` | Gaussian slice-window overlap, 0–99; default 90, as upstream |
 | `precision` | `fast-fp16` (default) or `source-fp32` |
 | `overwrite` | `False` by default; an existing mask is replaced only when `True` |

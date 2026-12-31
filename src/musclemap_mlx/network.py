@@ -15,7 +15,6 @@ from medmlx_core.typing import MetalKernel, MlxRuntime
 from musclemap_mlx.config import (
     INSTANCE_NORM_EPS,
     INSTNORM_LEAKY_HEADER,
-    LEAKY_SLOPE,
     ModelSpec,
     ParameterInventory,
 )
@@ -394,7 +393,6 @@ class MuscleMapUNet:
         self.precision: Precision = precision
         self._compute_dtype = mx.float16 if precision == "fast-fp16" else mx.float32
         self._winograd_min_channels = 128 if precision == "fast-fp16" else 256
-        self._leaky_slope = mx.array(LEAKY_SLOPE, dtype=self._compute_dtype)
         self._filters: dict[str, array] = {}
         self._biases: dict[str, array] = {}
         self._deconv_mm_weights: dict[str, array] = {}
@@ -631,44 +629,33 @@ class MuscleMapUNet:
             output_padding=1,
         )
 
-    def _norm(self, x: array) -> array:
-        axes = (1, 2)
-        x_fp32 = x.astype(self.mx.float32)
-        mean = self.mx.mean(x_fp32, axis=axes, keepdims=True)
-        variance = self.mx.var(x_fp32, axis=axes, keepdims=True, ddof=0)
-        return ((x_fp32 - mean) * self.mx.rsqrt(variance + INSTANCE_NORM_EPS)).astype(x.dtype)
-
-    def _activate(self, x: array) -> array:
-        return self.mx.maximum(x, x * self._leaky_slope)
-
     def _norm_activate(
         self, x: array, bias: array, *, residual: array | None = None
     ) -> array:
         channels = int(x.shape[3])
         kernels = self._kernels
-        if channels >= 64 and channels % 4 == 0 and kernels is not None:
-            c4 = channels // 4
-            tg_x = 8 if channels <= 128 else 16
-            grid_x = ((c4 + tg_x - 1) // tg_x) * tg_x
-            if residual is not None:
-                return kernels.instnorm_res(
-                    inputs=[x, bias, residual],
-                    template=[("T", x.dtype)],
-                    grid=(grid_x, 32, int(x.shape[0])),
-                    threadgroup=(tg_x, 32, 1),
-                    output_shapes=[x.shape],
-                    output_dtypes=[x.dtype],
-                )[0]
-            return kernels.instnorm(
-                inputs=[x, bias],
+        if kernels is None or channels < 64 or channels % 4:
+            raise RuntimeError("MuscleMap requires prepared four-channel normalization kernels")
+        c4 = channels // 4
+        tg_x = 8 if channels <= 128 else 16
+        grid_x = ((c4 + tg_x - 1) // tg_x) * tg_x
+        if residual is not None:
+            return kernels.instnorm_res(
+                inputs=[x, bias, residual],
                 template=[("T", x.dtype)],
                 grid=(grid_x, 32, int(x.shape[0])),
                 threadgroup=(tg_x, 32, 1),
                 output_shapes=[x.shape],
                 output_dtypes=[x.dtype],
             )[0]
-        y = self._activate(self._norm(x + bias))
-        return y + residual if residual is not None else y
+        return kernels.instnorm(
+            inputs=[x, bias],
+            template=[("T", x.dtype)],
+            grid=(grid_x, 32, int(x.shape[0])),
+            threadgroup=(tg_x, 32, 1),
+            output_shapes=[x.shape],
+            output_dtypes=[x.dtype],
+        )[0]
 
     def _norm_statistics(self, x: array, bias: array) -> array:
         """Return the ``(N, C, 4)`` statistics the fused normalization of ``x`` would use."""
