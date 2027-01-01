@@ -1,4 +1,4 @@
-"""Recorded MONAI 1.3.2 geometry parity, runnable without the GPU."""
+"""Recorded MONAI geometry parity, runnable without the GPU."""
 
 from __future__ import annotations
 
@@ -47,7 +47,7 @@ def _invert_cpu(
     return np.ascontiguousarray(original)
 
 
-def test_preprocess_matches_recorded_monai_132(reference_dir: Path) -> None:
+def test_preprocess_matches_recorded_monai(reference_dir: Path) -> None:
     with np.load(reference_dir / "preprocess.npz", allow_pickle=False) as fixture:
         data = fixture["input"]
         affine = fixture["loaded_affine"]
@@ -58,7 +58,7 @@ def test_preprocess_matches_recorded_monai_132(reference_dir: Path) -> None:
     assert np.allclose(prepared.geometry.spaced_affine, expected_affine, rtol=0.0, atol=1e-12)
 
 
-def test_inverse_logits_match_recorded_monai_132(reference_dir: Path) -> None:
+def test_inverse_logits_match_recorded_monai(reference_dir: Path) -> None:
     with np.load(reference_dir / "preprocess.npz", allow_pickle=False) as fixture:
         data = fixture["input"]
         affine = fixture["loaded_affine"]
@@ -70,7 +70,7 @@ def test_inverse_logits_match_recorded_monai_132(reference_dir: Path) -> None:
     assert np.array_equal(inverted, expected)
 
 
-def test_oblique_preprocess_matches_recorded_monai_132(reference_dir: Path) -> None:
+def test_oblique_preprocess_matches_recorded_monai(reference_dir: Path) -> None:
     with np.load(reference_dir / "preprocess_oblique.npz", allow_pickle=False) as fixture:
         data = fixture["input"]
         affine = fixture["loaded_affine"]
@@ -85,7 +85,7 @@ def test_oblique_preprocess_matches_recorded_monai_132(reference_dir: Path) -> N
     assert np.allclose(prepared.data, expected, rtol=0.0, atol=OBLIQUE_FLOAT32_TOL)
 
 
-def test_oblique_inverse_matches_recorded_monai_132(reference_dir: Path) -> None:
+def test_oblique_inverse_matches_recorded_monai(reference_dir: Path) -> None:
     with np.load(reference_dir / "preprocess_oblique.npz", allow_pickle=False) as fixture:
         data = fixture["input"]
         affine = fixture["loaded_affine"]

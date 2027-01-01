@@ -1,7 +1,8 @@
 # Upstream reference environment for MuscleMap v1.4 (dev-only).
-# The reference uses Python 3.11 with the upstream torch and MONAI versions.
-torch==2.4.1
-monai==1.3.2
+# MuscleMap v1.4 pins torch 2.4.1 and MONAI 1.3.2, which have known vulnerabilities.
+# scripts/make_reference_fixtures.py keeps the MONAI 1.3.2 behavior on these versions.
+torch==2.14.1
+monai==1.6.2
 numpy==1.24.4
 nibabel==5.2.1
 scipy==1.11.4

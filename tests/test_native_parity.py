@@ -1,4 +1,4 @@
-"""Native Metal execution against recorded MONAI 1.3.2 outputs."""
+"""Native Metal execution against recorded MONAI outputs."""
 
 from __future__ import annotations
 

@@ -116,5 +116,5 @@ pythonpath = ["scripts"]
 addopts = "--strict-config --strict-markers"
 markers = [
   "metal: needs the MLX Metal GPU; opt-in",
-  "oracle: compares against a recorded MONAI 1.3.2 reference; opt-in",
+  "oracle: compares against a recorded MONAI reference; opt-in",
 ]

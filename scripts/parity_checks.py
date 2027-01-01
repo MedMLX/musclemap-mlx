@@ -2,7 +2,7 @@
 
 These functions are maintainer tools, not package API. Point benchmark harnesses
 at this module with ``PYTHONPATH=scripts`` and the project interpreter. Recorded
-MONAI 1.3.2 outputs come from ``scripts/make_reference_fixtures.py``.
+MONAI outputs come from ``scripts/make_reference_fixtures.py``.
 """
 
 from __future__ import annotations
