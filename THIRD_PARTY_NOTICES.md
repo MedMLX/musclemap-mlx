@@ -16,8 +16,8 @@
 ## Dependencies, weights and data
 
 Dependencies declared in [pyproject.toml](pyproject.toml) are installed
-separately and keep their own licenses. MLX is the runtime backend. MONAI 1.3.2
-and PyTorch 2.4.1 are used only in the development reference environment; the
+separately and keep their own licenses. MLX is the runtime backend. MONAI 1.6.2
+and PyTorch 2.14.1 are used only in the development reference environment; the
 converter uses PyTorch's restricted `weights_only=True` deserializer and the
 runtime never imports Torch.
 

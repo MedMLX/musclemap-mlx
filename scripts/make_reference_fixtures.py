@@ -1,6 +1,9 @@
-"""Record independent MONAI 1.3.2 reference outputs for the MuscleMap port.
+"""Record independent MONAI reference outputs for the MuscleMap port.
 
-Run in the pinned oracle environment (Python 3.11, torch 2.4.1, MONAI 1.3.2):
+MuscleMap v1.4 uses MONAI 1.3.2. Two of its defaults changed by 1.6, so the
+transforms below set the 1.3.2 behavior explicitly.
+
+Run in the pinned oracle environment (Python 3.11, torch 2.14.1, MONAI 1.6.2):
 
     PYTHONPATH=src environment/oracle/.venv/bin/python \
         scripts/make_reference_fixtures.py --assets weights --output build/msk-porting/fixtures
@@ -17,6 +20,7 @@ import argparse
 import json
 import time
 from collections.abc import Hashable, Sequence
+from contextlib import AbstractContextManager
 from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -85,6 +89,12 @@ class _StageCallable(Protocol):
     def __call__(self, data: dict[Hashable, object]) -> dict[Hashable, object]: ...
 
 
+class _Normalizer(Protocol):
+    def trace_transform(self, to_trace: bool) -> AbstractContextManager[None]: ...
+
+    def __call__(self, img: torch.Tensor) -> torch.Tensor: ...
+
+
 class _Compose(Protocol):
     transforms: Sequence[_StageCallable]
 
@@ -104,10 +114,10 @@ class _MonaiTransforms(Protocol):
         self, keys: Sequence[str], *, pixdim: Sequence[float], mode: str
     ) -> _StageCallable: ...
 
-    def NormalizeIntensityd(self, keys: Sequence[str], *, nonzero: bool) -> _StageCallable: ...
+    def NormalizeIntensity(self, *, nonzero: bool) -> _Normalizer: ...
 
     def CropForegroundd(
-        self, keys: Sequence[str], *, source_key: str, margin: int
+        self, keys: Sequence[str], *, source_key: str, margin: int, allow_smaller: bool
     ) -> _StageCallable: ...
 
     def SpatialPadd(
@@ -223,6 +233,25 @@ def _rotated_affine(
 
 OBLIQUE_AFFINE = _rotated_affine(18.0, (0.9, 1.25, 2.5), (10.0, -6.0, 20.0))
 LARGE_AFFINE = _rotated_affine(8.0, (1.0, 1.2, 2.5), (15.0, -9.0, 25.0))
+
+
+class NormalizeForward:
+    """Normalize nonzero intensities without recording the step for ``Invertd``.
+
+    MuscleMap inverts only geometry. MONAI 1.6 would also undo the intensity
+    normalization, which rescales the predicted logits.
+    """
+
+    def __init__(self, keys: tuple[str, ...]) -> None:
+        self.keys = keys
+        self.normalize = _monai_transforms.NormalizeIntensity(nonzero=True)
+
+    def __call__(self, data: dict[Hashable, object]) -> dict[Hashable, object]:
+        output: dict[Hashable, object] = dict(data)
+        with self.normalize.trace_transform(False):
+            for key in self.keys:
+                output[key] = self.normalize(cast(torch.Tensor, output[key]))
+        return output
 
 
 class SqueezeTransform:
@@ -503,8 +532,11 @@ def _transforms(config_path: Path) -> _Compose:
             _monai_transforms.EnsureChannelFirstd(keys=["image"]),
             _monai_transforms.Orientationd(keys=["image"], axcodes="RAS"),
             _monai_transforms.Spacingd(keys=["image"], pixdim=spec.pix_dim, mode="bilinear"),
-            _monai_transforms.NormalizeIntensityd(keys=["image"], nonzero=True),
-            _monai_transforms.CropForegroundd(keys=["image"], source_key="image", margin=20),
+            NormalizeForward(keys=("image",)),
+            # MuscleMap's MONAI 1.3.2 clips the margin at the image edge; 1.6 pads by default.
+            _monai_transforms.CropForegroundd(
+                keys=["image"], source_key="image", margin=20, allow_smaller=True
+            ),
             _monai_transforms.SpatialPadd(
                 keys=["image"],
                 spatial_size=(256, 256, 1),

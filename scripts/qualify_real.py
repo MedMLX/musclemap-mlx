@@ -1,4 +1,4 @@
-"""Compare native Metal inference with recorded real-image MONAI 1.3.2 outputs.
+"""Compare native Metal inference with recorded real-image MONAI outputs.
 
 Run after recording with make_reference_fixtures.py:
 

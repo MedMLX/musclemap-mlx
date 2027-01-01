@@ -102,7 +102,9 @@ reduction rounding is reported separately.
   NiBabel 5.2.1, SciPy 1.11.4, one CPU thread. It ran on the Mac and on a
   separate Linux host with the same pinned dependencies. The table reports the
   largest error across the two executions. Both examples used eight-slice
-  chunks and 90% overlap.
+  chunks and 90% overlap. The development reference now runs PyTorch 2.14.1 and
+  MONAI 1.6.2 with the MONAI 1.3.2 crop and inversion behavior set explicitly.
+  It gives the same masks on both examples.
 - **Preprocessing:** CT differed by at most 4.77e-7 after float32
   normalization. MRI matched exactly. Reference reader pixels were checked
   independently with pinned NiBabel.

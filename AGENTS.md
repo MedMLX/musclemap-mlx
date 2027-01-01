@@ -9,7 +9,7 @@ make env       # locked Python 3.13 environment
 make qa        # Ruff and strict Pyright; needs host Node, runs no models
 make test      # offline package and CPU geometry contracts; no weights
 make metal     # opt-in native parity
-make oracle    # opt-in CPU MONAI 1.3.2 geometry
+make oracle    # opt-in CPU MONAI geometry
 make fixtures  # synthetic MONAI references via the Python 3.11 oracle environment
 make convert   # deterministic safetensors and record
 make build     # sdist and wheel
