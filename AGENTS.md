@@ -21,11 +21,11 @@ foreground voxels (inputs and tolerances in `docs/technical.md`).
 
 ## Rules
 
-- Work on `dev` and cut releases from `dev`, tagged `vX.Y.Z`.
+- Open pull requests against `main`. Releases are tagged `vX.Y.Z` on `main`.
 - `README.md` follows the MedMLX runtime layout (match `segresnet-mlx`) and is
   the only user doc. Developer verification goes in `docs/development.md`. This
-  file, `Makefile`, `docs/development.md`, `environment/` and `reference/` are
-  dev-only.
+  file, `Makefile`, `docs/development.md`, `environment/` and `reference/` stay
+  out of the published package.
 - Keep 114 output channels, the original 113 anatomical label IDs, instance
   normalization (no affine), LeakyReLU 0.01 and residual semantics.
 - Preserve RAS orientation, `pix_dim [1, 1, -1]` (source slice spacing),
