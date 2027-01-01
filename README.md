@@ -7,7 +7,7 @@ Segment 113 muscles and bones in whole-body MRI or CT scans with MuscleMap v1.4.
 [![PyPI](https://img.shields.io/pypi/v/musclemap-mlx)](https://pypi.org/project/musclemap-mlx/)
 [![Python](https://img.shields.io/pypi/pyversions/musclemap-mlx)](https://pypi.org/project/musclemap-mlx/)
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/musclemap-mlx.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
-[![License](https://img.shields.io/badge/License-MIT-blue)](https://github.com/MedMLX/musclemap-mlx/blob/v0.5.2/LICENSE)
+[![License](https://img.shields.io/badge/License-MIT-blue)](https://github.com/MedMLX/musclemap-mlx/blob/v0.5.3/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX/musclemap-mlx)
 [![MedMLX](https://img.shields.io/badge/MedMLX-A51C30)](https://github.com/MedMLX/medmlx)
@@ -36,7 +36,7 @@ create a virtual environment with [uv](https://docs.astral.sh/uv/getting-started
 ```bash
 uv venv --python 3.13
 source .venv/bin/activate
-uv pip install "musclemap-mlx>=0.5.2"
+uv pip install "musclemap-mlx>=0.5.3"
 ```
 
 ## Run
@@ -139,7 +139,7 @@ For the CLI and MCP server, install the `segment` group in an isolated tool
 environment. Skip the install if you already have `medmlx[all,mcp]`.
 
 ```sh
-uv tool install --python 3.13 "medmlx[segment,mcp]>=0.17.0"
+uv tool install --python 3.13 "medmlx[segment,mcp]>=0.18.0"
 medmlx doctor musclemap
 medmlx describe musclemap
 ```
@@ -152,4 +152,4 @@ medmlx run musclemap image_path=mri.nii.gz output_dir=outputs/cli-muscle
 
 ## License
 
-[MIT](https://github.com/MedMLX/musclemap-mlx/blob/v0.5.2/LICENSE). See [upstream license](https://github.com/MedMLX/musclemap-mlx/blob/v0.5.2/UPSTREAM_LICENSE) and [third-party notices](https://github.com/MedMLX/musclemap-mlx/blob/v0.5.2/THIRD_PARTY_NOTICES.md). Model weights retain their publisher terms ([Zenodo record 21929873](https://zenodo.org/records/21929873), MIT).
+[MIT](https://github.com/MedMLX/musclemap-mlx/blob/v0.5.3/LICENSE). See [upstream license](https://github.com/MedMLX/musclemap-mlx/blob/v0.5.3/UPSTREAM_LICENSE) and [third-party notices](https://github.com/MedMLX/musclemap-mlx/blob/v0.5.3/THIRD_PARTY_NOTICES.md). Model weights retain their publisher terms ([Zenodo record 21929873](https://zenodo.org/records/21929873), MIT).
