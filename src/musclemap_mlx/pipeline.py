@@ -555,12 +555,11 @@ def _infer_prepared(
                 if running:
                     mx.eval(running)
 
+    # Undo the recorded axis moves from an exact RAS grid. At 45 degrees of obliquity
+    # rounding could give the oriented affine other axis codes than the scan had.
+    codes = axis_codes(geometry.original_affine)
     if oriented_labels is not None:
-        original, _ = orient(
-            oriented_labels[None],
-            geometry.oriented_affine,
-            axis_codes(geometry.original_affine),
-        )
+        original, _ = orient(oriented_labels[None], np.eye(4), codes)
         labels = np.ascontiguousarray(original[0], dtype=np.int16)
     else:
         if oblique_logits is None:
@@ -579,11 +578,7 @@ def _infer_prepared(
             if plan is None
             else sample_volume(oblique_logits, plan, mode="bilinear", argmax=True)
         )
-        original_idx, _ = orient(
-            oriented_idx,
-            geometry.oriented_affine,
-            axis_codes(geometry.original_affine),
-        )
+        original_idx, _ = orient(oriented_idx, np.eye(4), codes)
         mapping = np.asarray(spec.class_labels, dtype=np.int16)
         labels = np.ascontiguousarray(mapping[original_idx[0].astype(np.int16, copy=False)])
     expected = geometry.original_shape

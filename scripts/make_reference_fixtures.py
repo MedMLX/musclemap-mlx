@@ -17,6 +17,7 @@ import argparse
 import json
 import time
 from collections.abc import Hashable, Sequence
+from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Protocol, cast
@@ -27,17 +28,6 @@ import numpy.typing as npt
 import scipy
 import torch
 from assets import verify_assets
-from monai.inferers.inferer import SliceInferer
-from monai.networks.layers.factories import Norm
-from monai.networks.nets.unet import UNet
-from monai.transforms.compose import Compose
-from monai.transforms.croppad.dictionary import CropForegroundd, SpatialPadd
-from monai.transforms.intensity.dictionary import NormalizeIntensityd
-from monai.transforms.io.dictionary import LoadImaged
-from monai.transforms.post.dictionary import AsDiscreted, Invertd
-from monai.transforms.spatial.dictionary import Orientationd, Spacingd
-from monai.transforms.transform import MapTransform
-from monai.transforms.utility.dictionary import EnsureChannelFirstd, EnsureTyped
 from scipy import ndimage as ndi
 
 from musclemap_mlx.config import CONFIG_NAME, load_model_config
@@ -91,12 +81,95 @@ class _TorchEntry(Protocol):
     def from_numpy(self, ndarray: npt.NDArray[np.generic]) -> torch.Tensor: ...
 
 
+class _StageCallable(Protocol):
+    def __call__(self, data: dict[Hashable, object]) -> dict[Hashable, object]: ...
+
+
+class _Compose(Protocol):
+    transforms: Sequence[_StageCallable]
+
+
+class _MonaiTransforms(Protocol):
+    """The ``monai.transforms`` constructors the recorder calls."""
+
+    def Compose(self, transforms: Sequence[_StageCallable]) -> _Compose: ...
+
+    def LoadImaged(self, keys: Sequence[str], *, image_only: bool) -> _StageCallable: ...
+
+    def EnsureChannelFirstd(self, keys: Sequence[str]) -> _StageCallable: ...
+
+    def Orientationd(self, keys: Sequence[str], *, axcodes: str) -> _StageCallable: ...
+
+    def Spacingd(
+        self, keys: Sequence[str], *, pixdim: Sequence[float], mode: str
+    ) -> _StageCallable: ...
+
+    def NormalizeIntensityd(self, keys: Sequence[str], *, nonzero: bool) -> _StageCallable: ...
+
+    def CropForegroundd(
+        self, keys: Sequence[str], *, source_key: str, margin: int
+    ) -> _StageCallable: ...
+
+    def SpatialPadd(
+        self, keys: Sequence[str], *, spatial_size: Sequence[int], method: str, mode: str
+    ) -> _StageCallable: ...
+
+    def EnsureTyped(self, keys: Sequence[str]) -> _StageCallable: ...
+
+    def AsDiscreted(self, keys: str, *, argmax: bool) -> _StageCallable: ...
+
+    def Invertd(
+        self,
+        keys: str,
+        *,
+        transform: _Compose,
+        orig_keys: str,
+        meta_keys: str,
+        orig_meta_keys: str,
+        meta_key_postfix: str,
+        nearest_interp: bool,
+        to_tensor: bool,
+        device: torch.device,
+    ) -> _StageCallable: ...
+
+
+class _Inferer(Protocol):
+    def __call__(self, inputs: torch.Tensor, network: torch.nn.Module) -> object: ...
+
+
+class _MonaiInferers(Protocol):
+    def SliceInferer(
+        self,
+        *,
+        roi_size: Sequence[int],
+        sw_batch_size: int,
+        spatial_dim: int,
+        mode: str,
+        overlap: float,
+    ) -> _Inferer: ...
+
+
 class _NormFactory(Protocol):
     INSTANCE: str
 
 
-class _ComposeLike(Protocol):
-    transforms: Sequence[object]
+class _MonaiLayers(Protocol):
+    Norm: _NormFactory
+
+
+class _MonaiNets(Protocol):
+    def UNet(
+        self,
+        *,
+        spatial_dims: int,
+        in_channels: int,
+        out_channels: int,
+        channels: Sequence[int],
+        act: str,
+        strides: Sequence[int],
+        num_res_units: int,
+        norm: str,
+    ) -> torch.nn.Module: ...
 
 
 class _SavezFn(Protocol):
@@ -106,6 +179,11 @@ class _SavezFn(Protocol):
 _nib = cast(_Nibabel, nib_runtime)
 _torch_fn = cast(_TorchEntry, torch)
 _save_npz = cast(_SavezFn, np.savez_compressed)
+# MONAI is installed only in the oracle environment, so the type checker sees these protocols.
+_monai_transforms = cast(_MonaiTransforms, import_module("monai.transforms"))
+_monai_inferers = cast(_MonaiInferers, import_module("monai.inferers"))
+_monai_layers = cast(_MonaiLayers, import_module("monai.networks.layers"))
+_monai_nets = cast(_MonaiNets, import_module("monai.networks.nets"))
 
 SCHEMA_VERSION = 1
 SMALL_SHAPE = (100, 90, 4)
@@ -147,11 +225,11 @@ OBLIQUE_AFFINE = _rotated_affine(18.0, (0.9, 1.25, 2.5), (10.0, -6.0, 20.0))
 LARGE_AFFINE = _rotated_affine(8.0, (1.0, 1.2, 2.5), (15.0, -9.0, 25.0))
 
 
-class SqueezeTransform(MapTransform):
+class SqueezeTransform:
     """Remove a leading singleton channel after argparse, as upstream does."""
 
     def __init__(self, keys: tuple[str, ...]) -> None:
-        super().__init__(keys)
+        self.keys = keys
 
     def __call__(self, data: dict[Hashable, object]) -> dict[Hashable, object]:
         output: dict[Hashable, object] = dict(data)
@@ -162,11 +240,11 @@ class SqueezeTransform(MapTransform):
         return output
 
 
-class RemapLabels(MapTransform):
+class RemapLabels:
     """Restore the publisher's anatomical IDs from network channel indices."""
 
     def __init__(self, keys: tuple[str, ...], id_map: dict[int, int]) -> None:
-        super().__init__(keys)
+        self.keys = keys
         self.id_map = id_map
 
     def __call__(self, data: dict[Hashable, object]) -> dict[Hashable, object]:
@@ -338,7 +416,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _record_real(
-    path: Path, network: UNet, config: Path, output: Path, chunk_size: int
+    path: Path, network: torch.nn.Module, config: Path, output: Path, chunk_size: int
 ) -> None:
     """Record upstream float32 chunk logits and the assembled anatomical mask.
 
@@ -403,10 +481,9 @@ def _record_real(
     )
 
 
-def _network(config_path: Path) -> UNet:
+def _network(config_path: Path) -> torch.nn.Module:
     spec = load_model_config(config_path)
-    norm_type = cast(_NormFactory, Norm).INSTANCE
-    return UNet(
+    return _monai_nets.UNet(
         spatial_dims=spec.spatial_dims,
         in_channels=spec.in_channels,
         out_channels=spec.out_channels,
@@ -414,42 +491,40 @@ def _network(config_path: Path) -> UNet:
         act=spec.act,
         strides=spec.strides,
         num_res_units=spec.num_res_units,
-        norm=norm_type,
+        norm=_monai_layers.Norm.INSTANCE,
     )
 
 
-def _transforms(config_path: Path) -> Compose:
+def _transforms(config_path: Path) -> _Compose:
     spec = load_model_config(config_path)
-    return Compose(
+    return _monai_transforms.Compose(
         [
-            LoadImaged(keys=["image"], image_only=False),
-            EnsureChannelFirstd(keys=["image"]),
-            Orientationd(keys=["image"], axcodes="RAS"),
-            Spacingd(keys=["image"], pixdim=spec.pix_dim, mode="bilinear"),
-            NormalizeIntensityd(keys=["image"], nonzero=True),
-            CropForegroundd(keys=["image"], source_key="image", margin=20),
-            SpatialPadd(
+            _monai_transforms.LoadImaged(keys=["image"], image_only=False),
+            _monai_transforms.EnsureChannelFirstd(keys=["image"]),
+            _monai_transforms.Orientationd(keys=["image"], axcodes="RAS"),
+            _monai_transforms.Spacingd(keys=["image"], pixdim=spec.pix_dim, mode="bilinear"),
+            _monai_transforms.NormalizeIntensityd(keys=["image"], nonzero=True),
+            _monai_transforms.CropForegroundd(keys=["image"], source_key="image", margin=20),
+            _monai_transforms.SpatialPadd(
                 keys=["image"],
                 spatial_size=(256, 256, 1),
                 method="end",
                 mode="constant",
             ),
-            EnsureTyped(keys=["image"]),
+            _monai_transforms.EnsureTyped(keys=["image"]),
         ]
     )
 
 
 def _run_stages(
     path: Path, config_path: Path
-) -> tuple[Compose, dict[str, npt.NDArray[np.generic]], dict[Hashable, object]]:
+) -> tuple[_Compose, dict[str, npt.NDArray[np.generic]], dict[Hashable, object]]:
     transforms = _transforms(config_path)
     data: dict[Hashable, object] = {"image": str(path)}
     stages: dict[str, npt.NDArray[np.generic]] = {}
     names = ["loaded", "channel", "orientation", "spacing", "normalize", "crop", "pad", "typed"]
-    steps = cast(_ComposeLike, transforms).transforms
-    for name, step in zip(names, steps, strict=True):
-        callable_step = cast(_StageCallable, step)
-        data = callable_step(data)
+    for name, step in zip(names, transforms.transforms, strict=True):
+        data = step(data)
         image = data["image"]
         if isinstance(image, torch.Tensor):
             stages[f"{name}_data"] = np.array(image.detach().cpu(), copy=True)
@@ -462,17 +537,13 @@ def _run_stages(
     return transforms, stages, data
 
 
-class _StageCallable(Protocol):
-    def __call__(self, data: dict[Hashable, object]) -> dict[Hashable, object]: ...
-
-
 def _invert_logits(
-    transforms: Compose, data: dict[Hashable, object], padded_logits: npt.NDArray[np.float32]
+    transforms: _Compose, data: dict[Hashable, object], padded_logits: npt.NDArray[np.float32]
 ) -> npt.NDArray[np.float32]:
     image = data["image"]
     if not isinstance(image, torch.Tensor):
         raise TypeError("upstream transform did not produce a tensor")
-    invert = Invertd(
+    invert = _monai_transforms.Invertd(
         keys="pred",
         transform=transforms,
         orig_keys="image",
@@ -497,9 +568,9 @@ def _invert_logits(
 
 
 def _run_pipeline(
-    transforms: Compose,
+    transforms: _Compose,
     data: dict[Hashable, object],
-    network: UNet,
+    network: torch.nn.Module,
     config_path: Path,
     *,
     filter_connected: bool = True,
@@ -516,7 +587,7 @@ def _run_pipeline(
     tensor = image
     if tensor.ndim == 4:
         tensor = tensor.unsqueeze(0)
-    inferer = SliceInferer(
+    inferer = _monai_inferers.SliceInferer(
         roi_size=spec.roi_size,
         sw_batch_size=spec.spatial_window_batch_size,
         spatial_dim=2,
@@ -528,7 +599,7 @@ def _run_pipeline(
     if not isinstance(raw_prediction, torch.Tensor):
         raise TypeError("SliceInferer did not return a tensor")
     single = raw_prediction.squeeze(0).squeeze(0)
-    invert = Invertd(
+    invert = _monai_transforms.Invertd(
         keys="pred",
         transform=transforms,
         orig_keys="image",
@@ -549,7 +620,7 @@ def _run_pipeline(
     if not isinstance(inverted_tensor, torch.Tensor):
         raise TypeError("Invertd did not produce a tensor")
     inverted_logits = np.asarray(inverted_tensor.detach().cpu(), dtype=np.float32)
-    discrete = AsDiscreted(keys="pred", argmax=True)(inverted)
+    discrete = _monai_transforms.AsDiscreted(keys="pred", argmax=True)(inverted)
     squeezed = SqueezeTransform(keys=("pred",))(dict(discrete))
     remapped = RemapLabels(keys=("pred",), id_map=inverse_map)(squeezed)
     result = remapped["pred"]
@@ -560,7 +631,7 @@ def _run_pipeline(
 
 
 def _run_chunked_pipeline(
-    path: Path, network: UNet, config_path: Path, *, chunk_size: int
+    path: Path, network: torch.nn.Module, config_path: Path, *, chunk_size: int
 ) -> npt.NDArray[np.int16]:
     image = _nib.load(str(path))
     affine = np.asarray(image.affine, dtype=np.float64)

@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from itertools import permutations, product
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Literal, Protocol, cast
+from typing import TYPE_CHECKING, Literal, Protocol, cast
 
 import nibabel as nib_runtime
 import numpy as np
@@ -26,6 +27,9 @@ from musclemap_mlx.geometry import (
 )
 from musclemap_mlx.network import MuscleMapUNet
 from musclemap_mlx.pipeline import SLICE_ROI, infer_volume
+
+if TYPE_CHECKING:
+    from mlx.core import array
 
 
 class _Header(Protocol):
@@ -281,3 +285,35 @@ def test_axis_aligned_z_crop_metal_pipeline_matches_full_z(
     monkeypatch.setattr("musclemap_mlx.pipeline.axis_aligned_inverse_2d", _no_inverse)
     labels_3d, _, _ = infer_volume(vol, affine, spec, net, chunk_size=50, overlap_percent=50)
     np.testing.assert_array_equal(labels, labels_3d)
+
+
+class _BrightVoxels:
+    """Stand in for the network: class 1 wherever the normalized image is positive."""
+
+    def __init__(self, mx: MlxRuntime) -> None:
+        self.mx = mx
+
+    def forward_nhwc_padded(self, x: array) -> array:
+        """Return 128 channels whose second one is the input."""
+        return self.mx.pad(x, [(0, 0), (0, 0), (0, 0), (1, 126)])
+
+
+@pytest.mark.metal
+def test_labels_return_to_their_voxels_at_45_degrees_of_obliquity(mx: MlxRuntime) -> None:
+    """Two voxel axes are equally close to R, so rounding picks the scan's axis codes."""
+    turn, tilt = np.deg2rad(45), np.deg2rad(20)
+    directions = np.array(
+        [[np.cos(turn), -np.sin(turn), 0], [np.sin(turn), np.cos(turn), 0], [0, 0, 1]]
+    ) @ np.array([[1, 0, 0], [0, np.cos(tilt), -np.sin(tilt)], [0, np.sin(tilt), np.cos(tilt)]])
+    spec = default_spec()
+    volume = np.full((4, 5, 6), 10, dtype=np.float32)
+    volume[0, :, 1] = volume[0, 3, :4] = 20
+    expected = np.where(volume == 20, spec.class_labels[1], 0)
+    network = cast(MuscleMapUNet, _BrightVoxels(mx))
+    for order in permutations(range(3)):
+        for signs in product((1.0, -1.0), repeat=3):
+            affine = np.eye(4)
+            affine[:3, :3] = directions[:, order] * signs
+            affine[:3, 3] = (-50.0, 30.0, -700.0)
+            labels, _, _ = infer_volume(volume, affine, spec, network)
+            np.testing.assert_array_equal(labels, expected, err_msg=f"{order} {signs}")
