@@ -112,7 +112,6 @@ reportUnnecessaryTypeIgnoreComment = "error"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["scripts"]
 addopts = "--strict-config --strict-markers"
 markers = [
   "metal: needs the MLX Metal GPU; opt-in",

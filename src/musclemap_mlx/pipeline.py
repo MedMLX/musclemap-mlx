@@ -323,7 +323,7 @@ def infer_volume(
     return keep_largest_components(full, inplace=True), effective, True
 
 
-def slice_windows(height: int, width: int, overlap: float) -> list[tuple[slice, slice]]:
+def _slice_windows(height: int, width: int, overlap: float) -> list[tuple[slice, slice]]:
     """Return 2D sliding-window slices using ``medmlx_core.sliding_window.dense_patch_slices``."""
     step_y = SLICE_ROI if height == SLICE_ROI else max(int(SLICE_ROI * (1 - overlap)), 1)
     step_x = SLICE_ROI if width == SLICE_ROI else max(int(SLICE_ROI * (1 - overlap)), 1)
@@ -343,7 +343,7 @@ def _infer_prepared(
     h_pad, w_pad, depth = geometry.padded_shape
     channels = spec.out_channels
 
-    windows = slice_windows(h_pad, w_pad, overlap)
+    windows = _slice_windows(h_pad, w_pad, overlap)
     importance = np.asarray(
         compute_importance_map(
             (SLICE_ROI, SLICE_ROI), "gaussian", GAUSSIAN_SIGMA_SCALE, np.float32
