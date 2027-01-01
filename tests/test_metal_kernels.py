@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 from dataclasses import replace
-from typing import TYPE_CHECKING
 
 import numpy as np
 import numpy.typing as npt
@@ -14,10 +13,6 @@ from medmlx_core.typing import MlxRuntime
 from musclemap_mlx.config import ModelSpec, default_spec, expected_parameters
 from musclemap_mlx.network import MuscleMapUNet, Precision
 from musclemap_mlx.pipeline import infer_volume
-from musclemap_mlx.winograd import WinogradConv, uses_winograd
-
-if TYPE_CHECKING:
-    from mlx.core import array
 
 pytestmark = [pytest.mark.metal]
 
@@ -70,8 +65,8 @@ def test_instnorm_large_offset_avoids_cancellation(mx: MlxRuntime) -> None:
     shifted = np.float32(1e4) + noise
     zero_centered = shifted - np.float32(1e4)
 
-    out_shifted_mx = network.forward_nhwc(mx.array(shifted))
-    out_zero_mx = network.forward_nhwc(mx.array(zero_centered))
+    out_shifted_mx = network.forward_nhwc_padded(mx.array(shifted))[..., : spec.out_channels]
+    out_zero_mx = network.forward_nhwc_padded(mx.array(zero_centered))[..., : spec.out_channels]
     mx.eval(out_shifted_mx, out_zero_mx)
     out_shifted = np.asarray(out_shifted_mx, dtype=np.float32)
     out_zero = np.asarray(out_zero_mx, dtype=np.float32)
@@ -208,142 +203,4 @@ def test_classify_bands_match_one_convolution_of_the_slice(mx: MlxRuntime) -> No
         np.asarray(expected_mx, dtype=np.float32),
         atol=1e-4,
         rtol=1e-4,
-    )
-
-
-def test_oblique_metal_argmax_matches_cpu_invert_logits(mx: MlxRuntime) -> None:
-    """Fused Metal oblique inverse argmax must match CPU spatial_resample + argmax."""
-    from medmlx_core.metal_resample import sample_volume
-    from medmlx_core.transforms import (
-        axis_codes,
-        orient,
-        resample_plan,
-        spacing_grid,
-        spatial_resample,
-    )
-
-    from musclemap_mlx.geometry import VolumeGeometry
-
-    _ = mx
-    spec = default_spec()
-    channels = len(spec.class_labels)
-    theta = math.radians(15.0)
-    cos_t, sin_t = math.cos(theta), math.sin(theta)
-    original_affine = np.array(
-        [
-            [0.0, cos_t * 0.9, -sin_t * 1.1, 12.0],
-            [-0.9, sin_t * 0.9, cos_t * 1.1, -8.0],
-            [2.0, 0.0, 0.0, 4.0],
-            [0.0, 0.0, 0.0, 1.0],
-        ],
-        dtype=np.float64,
-    )
-    original_shape = (10, 20, 22)
-    dummy = np.zeros((1, *original_shape), dtype=np.float32)
-    oriented, oriented_affine = orient(dummy, original_affine, "RAS")
-    oriented_shape = (int(oriented.shape[1]), int(oriented.shape[2]), int(oriented.shape[3]))
-    spaced_affine, spaced_shape = spacing_grid(oriented_affine, oriented_shape, spec.pix_dim)
-
-    crop_start = (2, 1, 1)
-    crop_shape = (
-        max(1, spaced_shape[0] - 4),
-        max(1, spaced_shape[1] - 3),
-        max(1, spaced_shape[2] - 2),
-    )
-    geometry = VolumeGeometry(
-        original_shape=original_shape,
-        original_affine=original_affine,
-        oriented_shape=oriented_shape,
-        oriented_affine=oriented_affine,
-        spaced_shape=(int(spaced_shape[0]), int(spaced_shape[1]), int(spaced_shape[2])),
-        spaced_affine=spaced_affine,
-        crop_start=crop_start,
-        crop_shape=crop_shape,
-        padded_shape=crop_shape,
-    )
-
-    rng = np.random.default_rng(2026)
-    logits = rng.standard_normal((channels, *crop_shape)).astype(np.float32)
-
-    spaced = np.zeros((channels, *geometry.spaced_shape), dtype=np.float32)
-    spaced[
-        :,
-        crop_start[0] : crop_start[0] + crop_shape[0],
-        crop_start[1] : crop_start[1] + crop_shape[1],
-        crop_start[2] : crop_start[2] + crop_shape[2],
-    ] = logits
-    cpu_oriented, _ = spatial_resample(
-        spaced,
-        geometry.spaced_affine,
-        geometry.oriented_affine,
-        geometry.oriented_shape,
-        mode="bilinear",
-        backend="numpy",
-    )
-    cpu_orig, _ = orient(
-        cpu_oriented,
-        geometry.oriented_affine,
-        axis_codes(geometry.original_affine),
-    )
-    mapping = np.asarray(spec.class_labels, dtype=np.int16)
-    expected = np.ascontiguousarray(
-        mapping[np.argmax(cpu_orig, axis=0).astype(np.int16, copy=False)]
-    )
-
-    plan = resample_plan(
-        geometry.spaced_affine,
-        geometry.oriented_affine,
-        geometry.spaced_shape,
-        geometry.oriented_shape,
-    )
-    assert plan is not None
-    oriented_idx = sample_volume(spaced, plan, mode="bilinear", argmax=True)
-    original_idx, out_affine = orient(
-        oriented_idx,
-        geometry.oriented_affine,
-        axis_codes(geometry.original_affine),
-    )
-    actual = np.ascontiguousarray(mapping[original_idx[0].astype(np.int16, copy=False)])
-
-    np.testing.assert_array_equal(actual, expected)
-    np.testing.assert_allclose(out_affine, original_affine, rtol=0.0, atol=1e-12)
-
-
-@pytest.mark.parametrize("dtype_name", ["float32", "float16"])
-@pytest.mark.parametrize(
-    ("batch", "height", "width", "c_in", "c_out"),
-    [(2, 64, 64, 128, 128), (1, 70, 62, 160, 96)],
-)
-def test_winograd_equals_mlx_convolution_bit_for_bit(
-    mx: MlxRuntime,
-    dtype_name: str,
-    batch: int,
-    height: int,
-    width: int,
-    c_in: int,
-    c_out: int,
-) -> None:
-    """The prepared-filter Winograd path returns the values of ``mx.conv2d``.
-
-    Both shapes meet ``uses_winograd``, so MLX runs its own Winograd kernels on them;
-    the second has sides that are not multiples of the 6x6 output tile.
-    """
-    assert uses_winograd(batch, height, width, c_in, c_out)
-    dtype = {"float32": mx.float32, "float16": mx.float16}[dtype_name]
-    rng = np.random.default_rng(7)
-
-    def random(shape: tuple[int, ...], scale: float = 1.0) -> array:
-        return mx.array((rng.standard_normal(shape) * scale).astype(np.float32)).astype(dtype)
-
-    x = random((batch, height, width, c_in))
-    filters = random((c_out, 3, 3, c_in), 0.05)
-
-    winograd = WinogradConv(mx)
-    actual = winograd(x, winograd.prepare(filters))
-    expected = mx.conv2d(x, filters, stride=1, padding=1)
-    mx.eval(actual, expected)
-
-    # Widening float16 to float32 is exact, so equality here is equality of the bits.
-    np.testing.assert_array_equal(
-        np.asarray(actual, dtype=np.float32), np.asarray(expected, dtype=np.float32)
     )

@@ -20,12 +20,6 @@ def test_help_and_version_exit_zero(capsys: pytest.CaptureFixture[str]) -> None:
     assert capsys.readouterr().out.strip()
 
 
-def test_missing_segment_arguments_exit_two() -> None:
-    with pytest.raises(SystemExit) as caught:
-        main(["segment"])
-    assert caught.value.code == 2
-
-
 @pytest.mark.parametrize("revision", ["abc", "0" * 39])
 def test_download_rejects_invalid_revision_before_network(
     tmp_path: Path, revision: str

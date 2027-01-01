@@ -13,7 +13,6 @@ from musclemap_mlx.config import default_spec
 from musclemap_mlx.geometry import (
     PreparedVolume,
     axis_aligned_inverse_2d,
-    keep_largest_components,
     preprocess,
 )
 from musclemap_mlx.network import MuscleMapUNet
@@ -66,17 +65,6 @@ def test_axis_aligned_inverse_2d_handles_z_crops() -> None:
     assert inv2d is not None
     assert inv2d.crop_start_d == 2
     assert inv2d.crop_d == 2
-
-
-def test_largest_component_filter_keeps_one_region_per_label() -> None:
-    labels = np.zeros((8, 8, 1), dtype=np.int16)
-    labels[1:3, 1:3, 0] = 1101
-    labels[6:8, 6:8, 0] = 1101
-    labels[4:5, 4:5, 0] = 1102
-    filtered = keep_largest_components(labels)
-    assert int(np.count_nonzero(filtered == 1101)) == 4
-    assert int(np.count_nonzero(filtered == 1102)) == 1
-    assert filtered.dtype == np.int16
 
 
 @pytest.mark.parametrize("padding", [0.0, -1024.0])

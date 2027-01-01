@@ -360,8 +360,8 @@ class MuscleMapUNet:
     Activations are channel-last inside ``_forward_nhwc_padded``; ``__call__``
     accepts and returns channel-first ``(N, 1, H, W)`` / ``(N, 114, H, W)``
     float32 arrays, matching ``monai.networks.nets.UNet``, while
-    :meth:`forward_nhwc` and :meth:`forward_nhwc_padded` keep channel-last layout
-    for Metal sliding-window accumulation.
+    :meth:`forward_nhwc_padded` keeps channel-last layout for Metal
+    sliding-window accumulation.
 
     The top 114-channel decoder stage is zero-padded to 128 channels in
     :meth:`_prepare` so MLX dispatches aligned implicit-GEMM kernels and the
@@ -829,10 +829,6 @@ class MuscleMapUNet:
         casted = x if x.dtype == self._compute_dtype else x.astype(self._compute_dtype)
         with self.mx.stream(self.mx.gpu):
             return self._forward_nhwc_padded(casted)
-
-    def forward_nhwc(self, x: array) -> array:
-        """Return ``(N, H, W, 114)`` logits for a ``(N, H, W, 1)`` float32/float16 batch."""
-        return self.forward_nhwc_padded(x)[..., : self.spec.out_channels]
 
     def forward_top_features(self, x: array) -> tuple[array, array]:
         """Return the top transposed convolution and its normalization statistics.

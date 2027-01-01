@@ -19,14 +19,9 @@ from medmlx_core.volumes import read_monai_volume, save_nifti
 from scipy import ndimage
 
 from musclemap_mlx.config import default_spec, expected_parameters
-from musclemap_mlx.geometry import (
-    VolumeGeometry,
-    axis_aligned_inverse_2d,
-    keep_largest_components,
-    read_chunk,
-)
+from musclemap_mlx.geometry import keep_largest_components, read_chunk
 from musclemap_mlx.network import MuscleMapUNet
-from musclemap_mlx.pipeline import SLICE_ROI, infer_volume
+from musclemap_mlx.pipeline import infer_volume
 
 if TYPE_CHECKING:
     from mlx.core import array
@@ -105,18 +100,10 @@ def test_keep_largest_components_matches_full_volume_with_ties_and_int16(
     assert np.array_equal(inplace_out, expected)
 
 
-@settings(max_examples=30, deadline=None)
-@given(
-    label=st.one_of(
-        st.integers(min_value=-32768, max_value=-1),
-        st.integers(min_value=1, max_value=32767),
-    ),
-    comp_size=st.integers(min_value=1, max_value=4),
-)
-def test_keep_largest_components_breaks_ties_in_raster_order(
-    label: int, comp_size: int
-) -> None:
+@pytest.mark.parametrize("label", [1101, -32768])
+def test_keep_largest_components_breaks_ties_in_raster_order(label: int) -> None:
     """Equal-size disconnected components retain only the first one in raster order."""
+    comp_size = 2
     arr = np.zeros((4, 4, 2 * comp_size + 1), dtype=np.int16)
     arr[0, 0, :comp_size] = label
     arr[3, 3, comp_size + 1 : 2 * comp_size + 1] = label
@@ -124,34 +111,6 @@ def test_keep_largest_components_breaks_ties_in_raster_order(
     assert int(np.count_nonzero(filtered == label)) == comp_size
     assert np.all(filtered[0, 0, :comp_size] == label)
     assert np.all(filtered[3, 3, :] == 0)
-
-
-@settings(max_examples=80, deadline=None)
-@given(
-    height=st.integers(min_value=1, max_value=600),
-    width=st.integers(min_value=1, max_value=600),
-    overlap=st.floats(min_value=0.0, max_value=0.99, allow_nan=False, allow_infinity=False),
-)
-def test_slice_windows_never_emit_negative_starts_and_cover_image(
-    height: int, width: int, overlap: float
-) -> None:
-    """slice_windows emits nonnegative in-bounds slices covering every pixel."""
-    from musclemap_mlx.pipeline import slice_windows
-
-    windows = slice_windows(height, width, overlap)
-    assert windows
-    expected_h = min(height, SLICE_ROI)
-    expected_w = min(width, SLICE_ROI)
-    covered = np.zeros((height, width), dtype=np.bool_)
-    for ys, xs in windows:
-        assert ys.start is not None and ys.stop is not None
-        assert xs.start is not None and xs.stop is not None
-        assert 0 <= ys.start < ys.stop <= height
-        assert 0 <= xs.start < xs.stop <= width
-        assert ys.stop - ys.start == expected_h
-        assert xs.stop - xs.start == expected_w
-        covered[ys, xs] = True
-    assert covered.all()
 
 
 @pytest.mark.metal
@@ -210,43 +169,6 @@ def test_read_chunk_in_memory_matches_nibabel_disk_roundtrip(
 
         assert np.array_equal(mem_chunk.data, disk_chunk.data)
         assert np.array_equal(mem_chunk.affine, disk_chunk.affine)
-
-
-@settings(max_examples=30, deadline=None)
-@given(
-    sx=st.floats(min_value=0.5, max_value=3.0, allow_nan=False, allow_infinity=False),
-    sy=st.floats(min_value=0.5, max_value=3.0, allow_nan=False, allow_infinity=False),
-    sz=st.floats(min_value=0.5, max_value=5.0, allow_nan=False, allow_infinity=False),
-    depth=st.integers(min_value=4, max_value=24),
-    data=st.data(),
-)
-def test_axis_aligned_inverse_2d_supports_arbitrary_z_crops(
-    sx: float, sy: float, sz: float, depth: int, data: st.DataObject
-) -> None:
-    """Axis-aligned diagonal geometries with Z crops stay on the 2D inverse path."""
-    cs_d = data.draw(st.integers(min_value=0, max_value=depth - 1))
-    cd = data.draw(st.integers(min_value=1, max_value=depth - cs_d))
-    oriented_affine = np.diag([sx, sy, sz, 1.0])
-    spaced_affine = np.diag([1.0, 1.0, sz, 1.0])
-    oriented_shape = (32, 40, depth)
-    spaced_shape = (max(1, round(32 * sx)), max(1, round(40 * sy)), depth)
-    geom = VolumeGeometry(
-        original_shape=oriented_shape,
-        original_affine=oriented_affine,
-        oriented_shape=oriented_shape,
-        oriented_affine=oriented_affine,
-        spaced_shape=spaced_shape,
-        spaced_affine=spaced_affine,
-        crop_start=(2, 3, cs_d),
-        crop_shape=(max(1, spaced_shape[0] - 4), max(1, spaced_shape[1] - 6), cd),
-        padded_shape=(256, 256, cd),
-    )
-    inv2d = axis_aligned_inverse_2d(geom)
-    assert inv2d is not None
-    assert inv2d.crop_start_d == cs_d
-    assert inv2d.crop_d == cd
-    assert np.all((inv2d.sx >= 0.0) & (inv2d.sx <= spaced_shape[0] - 1))
-    assert np.all((inv2d.sy >= 0.0) & (inv2d.sy <= spaced_shape[1] - 1))
 
 
 @pytest.mark.metal

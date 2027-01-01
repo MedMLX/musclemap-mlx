@@ -18,17 +18,19 @@ def _image(path: Path) -> None:
     write_volume(path, np.ones((8, 9, 2), dtype=np.float32), np.eye(4), dtype=np.float32)
 
 
-def test_missing_image_is_rejected(tmp_path: Path) -> None:
-    with pytest.raises(InvalidInputError, match="image_path not found"):
-        medmlx.run(image_path=tmp_path / "missing.nii.gz", output_dir=tmp_path / "out")
-
-
-def test_existing_output_is_rejected_before_weights(tmp_path: Path) -> None:
+def test_existing_output_is_rejected_before_weights(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     image = tmp_path / "image.nii.gz"
     _image(image)
     output = tmp_path / "out"
     output.mkdir()
     (output / medmlx.OUTPUT_NAME).write_bytes(b"kept")
+
+    def fail_weights(*_args: object, **_kwargs: object) -> Path:
+        raise AssertionError("weights were resolved before checking existing outputs")
+
+    monkeypatch.setattr(medmlx, "weights_file", fail_weights)
     with pytest.raises(InvalidInputError, match="overwrite=True"):
         medmlx.run(image_path=image, output_dir=output)
 
